@@ -178,6 +178,7 @@ void ShowAboutDialog(HWND parent);
 void LaunchMode(int argc, WCHAR** argv);
 BOOL MatchExtension(const WCHAR* fileExt, const WCHAR* typeList);
 void ExecuteProgram(ProgramConfig* prog, WCHAR** files, int fileCount);
+BOOL ParamUsesPlaceholders(const WCHAR* param);
 HICON LoadIconFromPath(const WCHAR* iconPath);
 void ExpandEnvStrings(const WCHAR* src, WCHAR* dst, DWORD dstSize);
 void ResolvePathString(const WCHAR* src, WCHAR* dst, DWORD dstSize);
@@ -3640,15 +3641,136 @@ static BOOL LaunchProcess(const WCHAR* cmdLine, const WCHAR* path,
     return ok;
 }
 
+// ---------------------------------------------------------------------------
+// %1, %2 ... and %* in Param
+//
+// The command line used to be "program" + Param + the file list, so a Param
+// holding "%1" passed that text to the program instead of the file name.  A
+// Param that mentions a placeholder is now filled from the files on the
+// command line instead: %1 is the first file, %2 the second (... up to %9),
+// and %* every file, quoted and separated by one space.  A literal percent
+// sign is written as %%.  Only when no placeholder appears is the old
+// behaviour kept and the file list appended at the end.
+//
+// The substituted values are quoted: the file names come from a shell command
+// line and may well contain spaces.  %0 is left alone, so a .bat wrapper can
+// still use the script name cmd.exe gives it.
+// ---------------------------------------------------------------------------
+
+// TRUE when Param places the files itself; the file list is then not appended
+// a second time at the end of the command line.
+BOOL ParamUsesPlaceholders(const WCHAR* param) {
+    const WCHAR* p;
+
+    for (p = param; p && *p; p++) {
+        if (*p != L'%') continue;
+        if (p[1] == L'%' || p[1] == L'\0') { p++; continue; }   // escaped percent
+        if (p[1] == L'*' || (p[1] >= L'1' && p[1] <= L'9')) return TRUE;
+    }
+
+    return FALSE;
+}
+
+// Everything %* stands for, as one quoted, space separated list:
+// `"a.txt" "b.txt"`.  FALSE when the text does not fit.
+static BOOL AppendQuotedFiles(WCHAR* dst, DWORD size, WCHAR** files, int fileCount) {
+    for (int i = 0; i < fileCount; i++) {
+        size_t len = wcslen(dst);
+        int need;
+
+        if (!files[i] || !*files[i]) continue;
+
+        need = swprintf(dst + len, (int)(size - len), L"%ls\"%ls\"",
+                        len > 0 ? L" " : L"", files[i]);
+        if (need < 0 || (DWORD)need >= size - len) return FALSE;
+    }
+
+    return TRUE;
+}
+
+// Fill one Param value from the file list.  Returns FALSE when the result does
+// not fit, so the caller reports an error instead of starting the program with
+// a command line that lost its tail.
+static BOOL ExpandParamPlaceholders(const WCHAR* param, WCHAR** files, int fileCount,
+                                    WCHAR* out, DWORD outSize) {
+    DWORD pos = 0;
+    const WCHAR* p;
+
+    out[0] = L'\0';
+
+    for (p = param; *p; p++) {
+        if (*p != L'%') {
+            if (pos + 1 >= outSize) return FALSE;
+            out[pos++] = *p;
+            continue;
+        }
+
+        if (p[1] == L'%') {                         // %% is one percent sign
+            if (pos + 1 >= outSize) return FALSE;
+            out[pos++] = L'%';
+            p++;
+            continue;
+        }
+
+        if (p[1] == L'\0') {                        // a lone percent at the end
+            if (pos + 1 >= outSize) return FALSE;
+            out[pos++] = L'%';
+            continue;
+        }
+
+        if (p[1] == L'*') {
+            if (!AppendQuotedFiles(out, outSize, files, fileCount)) return FALSE;
+            pos = (DWORD)wcslen(out);
+            p++;
+            continue;
+        }
+
+        if (p[1] >= L'1' && p[1] <= L'9') {
+            int index = p[1] - L'0';
+
+            // A file that was not passed (%3 with two files) leaves nothing
+            if (index <= fileCount && files[index - 1] && *files[index - 1]) {
+                int need;
+
+                if (pos + 2 >= outSize) return FALSE;
+                out[pos++] = L'"';
+                out[pos] = L'\0';
+
+                need = swprintf(out + pos, (int)(outSize - pos), L"%ls", files[index - 1]);
+                if (need < 0 || (DWORD)need >= outSize - pos) return FALSE;
+                pos += (DWORD)need;
+
+                if (pos + 1 >= outSize) return FALSE;
+                out[pos++] = L'"';
+                out[pos] = L'\0';
+            }
+            p++;
+            continue;
+        }
+
+        // A percent sign that starts nothing known is kept as written (%0 too)
+        if (pos + 1 >= outSize) return FALSE;
+        out[pos++] = *p;
+    }
+
+    out[pos] = L'\0';
+    return TRUE;
+}
+
 // Execute program with files
 void ExecuteProgram(ProgramConfig* prog, WCHAR** files, int fileCount) {
     WCHAR expandedPath[MAX_PATH_LEN];
     WCHAR expandedStart[MAX_PATH_LEN];
     WCHAR expandedParam[MAX_PARAM_LEN];
+    WCHAR paramLine[MAX_PATH_LEN * 4];
+    BOOL usesPlaceholders;
     
     wcscpy_s(expandedPath, MAX_PATH_LEN, ProgramPath(prog));
     ExpandEnvStrings(prog->start, expandedStart, MAX_PATH_LEN);
     ExpandEnvStrings(prog->param, expandedParam, MAX_PARAM_LEN);
+
+    // %ENV% and $(...) are already expanded, so this pass only sees plain text
+    usesPlaceholders = ParamUsesPlaceholders(expandedParam);
     
     // Determine window state
     int nShowCmd = SW_SHOWNORMAL;
@@ -3659,9 +3781,23 @@ void ExecuteProgram(ProgramConfig* prog, WCHAR** files, int fileCount) {
     if (ProgramMode(prog) == MODE_SEPARATE) {
         // Independent mode - launch for each file
         for (int i = 0; i < fileCount; i++) {
-            WCHAR cmdLine[MAX_PATH_LEN * 2];
-            swprintf(cmdLine, MAX_PATH_LEN * 2, L"\"%s\" %s \"%s\"", 
-                expandedPath, expandedParam, files[i]);
+            WCHAR cmdLine[MAX_PATH_LEN * 4];
+            WCHAR* oneFile[1];
+
+            oneFile[0] = files[i];
+
+            if (usesPlaceholders) {
+                if (!ExpandParamPlaceholders(expandedParam, oneFile, 1,
+                                             paramLine, MAX_PATH_LEN * 4)) {
+                    MessageBoxW(NULL, L"启动参数太长，无法为文件 %s 生成命令行！",
+                                L"错误", MB_OK | MB_ICONERROR);
+                    return;
+                }
+                swprintf(cmdLine, MAX_PATH_LEN * 4, L"\"%s\" %s", expandedPath, paramLine);
+            } else {
+                swprintf(cmdLine, MAX_PATH_LEN * 4, L"\"%s\" %s \"%s\"", 
+                    expandedPath, expandedParam, files[i]);
+            }
             
             if (!LaunchProcess(cmdLine, expandedPath, expandedStart, nShowCmd)) {
                 WCHAR errMsg[512];
@@ -3672,12 +3808,23 @@ void ExecuteProgram(ProgramConfig* prog, WCHAR** files, int fileCount) {
     } else {
         // Merged mode - launch once with all files
         WCHAR cmdLine[MAX_PATH_LEN * 4] = {0};
-        swprintf(cmdLine, MAX_PATH_LEN * 4, L"\"%s\" %s", expandedPath, expandedParam);
         
-        for (int i = 0; i < fileCount; i++) {
-            wcscat_s(cmdLine, MAX_PATH_LEN * 4, L" \"");
-            wcscat_s(cmdLine, MAX_PATH_LEN * 4, files[i]);
-            wcscat_s(cmdLine, MAX_PATH_LEN * 4, L"\"");
+        if (usesPlaceholders) {
+            if (!ExpandParamPlaceholders(expandedParam, files, fileCount,
+                                         paramLine, MAX_PATH_LEN * 4)) {
+                MessageBoxW(NULL, L"启动参数太长，无法生成命令行！",
+                            L"错误", MB_OK | MB_ICONERROR);
+                return;
+            }
+            swprintf(cmdLine, MAX_PATH_LEN * 4, L"\"%s\" %s", expandedPath, paramLine);
+        } else {
+            swprintf(cmdLine, MAX_PATH_LEN * 4, L"\"%s\" %s", expandedPath, expandedParam);
+
+            for (int i = 0; i < fileCount; i++) {
+                wcscat_s(cmdLine, MAX_PATH_LEN * 4, L" \"");
+                wcscat_s(cmdLine, MAX_PATH_LEN * 4, files[i]);
+                wcscat_s(cmdLine, MAX_PATH_LEN * 4, L"\"");
+            }
         }
         
         if (!LaunchProcess(cmdLine, expandedPath, expandedStart, nShowCmd)) {
