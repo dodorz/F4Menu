@@ -44,11 +44,13 @@
 
 #define MAX_PROGRAMS 100
 #define MAX_PATH_LEN 1024
-#define MAX_PARAM_LEN 512
+#define MAX_COMMAND_LEN 2048   // the Path value: program plus its arguments
+#define MAX_PARAM_LEN 512      // the argument part of a divided command line
 #define MAX_TYPE_LEN 1024
 #define MAX_NAME_LEN 256
 #define MAX_EXTRA_LEN 1024     // keys of a program section this version does not know
 #define MAX_COMMENT_LEN 1024   // comment lines kept inside a program section
+#define LISTVIEW_COLUMNS 7     // icon, name, command, start, mode, window, types
 
 // Launch mode of a program
 #define MODE_SEPARATE 0
@@ -73,7 +75,6 @@
 
 #define IDD_EDIT_NAME 2001
 #define IDD_EDIT_PATH 2002
-#define IDD_EDIT_PARAM 2003
 #define IDD_EDIT_START 2004
 #define IDD_EDIT_ICON_FILE 2005
 #define IDD_EDIT_TYPE 2006
@@ -96,16 +97,16 @@
 // interpret, so hand-written notes and keys survive a rewrite.
 typedef struct {
     WCHAR name[MAX_NAME_LEN];
-    WCHAR path[MAX_PATH_LEN];          // raw value as written in the INI
-    WCHAR resolvedPath[MAX_PATH_LEN];  // path after %ENV% and $(...) expansion
-    WCHAR param[MAX_PARAM_LEN];
+    WCHAR path[MAX_COMMAND_LEN];           // raw command line: program plus arguments
+    WCHAR resolvedProgram[MAX_PATH_LEN];   // program after %ENV%, $(...) and the PATH lookup
+    WCHAR resolvedArgs[MAX_PARAM_LEN];     // arguments after %ENV% and $(...)
     WCHAR start[MAX_PATH_LEN];
     WCHAR icon[MAX_PATH_LEN];          // raw value as written in the INI
     WCHAR resolvedIcon[MAX_PATH_LEN];  // icon string after %ENV% and $(...) expansion
     WCHAR type[MAX_TYPE_LEN];
     int mode;                 // MODE_SEPARATE, MODE_MERGE or MODE_INHERIT
     int window;               // WINDOW_NORMAL/MAX/MIN or WINDOW_INHERIT
-    BOOL resolved;            // resolvedPath / resolvedIcon hold a current value
+    BOOL resolved;            // resolvedProgram / resolvedArgs / resolvedIcon are current
     WCHAR extra[MAX_EXTRA_LEN];
     WCHAR comments[MAX_COMMENT_LEN];
 } ProgramConfig;
@@ -150,7 +151,7 @@ typedef struct {
     int winPosY;
     int winWidth;
     int winHeight;
-    int columnWidths[8];
+    int columnWidths[LISTVIEW_COLUMNS];
 } Settings;
 
 Settings g_settings = {0};
@@ -184,6 +185,7 @@ void ExpandEnvStrings(const WCHAR* src, WCHAR* dst, DWORD dstSize);
 void ResolvePathString(const WCHAR* src, WCHAR* dst, DWORD dstSize);
 void ResolveProgramPaths(ProgramConfig* prog);
 const WCHAR* ProgramPath(ProgramConfig* prog);
+const WCHAR* ProgramArgs(ProgramConfig* prog);
 const WCHAR* ProgramIcon(ProgramConfig* prog);
 static BOOL PathExists(const WCHAR* path);
 BOOL GetExeProductName(const WCHAR* exePath, WCHAR* name, DWORD nameSize);
@@ -306,8 +308,8 @@ void ExpandEnvStrings(const WCHAR* src, WCHAR* dst, DWORD dstSize) {
 // A path may contain "$(...)": the text between the parentheses is run through
 // the command processor, and the string it writes to standard output replaces
 // the whole expression.  Only the resolved value is cached (in
-// ProgramConfig::resolvedPath / resolvedIcon); the INI file, the main list and
-// the edit dialog keep the unresolved text the user wrote.
+// ProgramConfig::resolvedProgram / resolvedArgs / resolvedIcon); the INI file,
+// the main list and the edit dialog keep the unresolved text the user wrote.
 // ---------------------------------------------------------------------------
 #define RESOLVE_TIMEOUT_MS       3000    // a hanging command must not freeze the UI
 #define RESOLVE_MAX_OUTPUT       8192    // bytes captured from standard output
@@ -939,36 +941,176 @@ static void ResolveIconFilePart(WCHAR* iconValue, DWORD size) {
     else wcsncpy_s(iconValue, size, found, _TRUNCATE);
 }
 
-// Re-resolve both path fields of a program and cache the result in its state.
-// A Path value that is not an existing file is looked up as a bare command name,
-// so "scoopx" ends up as the shim script next to it on the PATH.
+// Split a command line into the program and its arguments.
+//
+// The value may be written in any of the usual shapes: a quoted program
+// ("C:\Program Files\App\App.exe" -x), an unquoted path that contains spaces
+// (C:\Program Files\App\App.exe -x) or a bare command name followed by
+// arguments (scoopx JPEGView).  An unquoted program is taken to be the longest
+// prefix that names an existing file, which is what keeps paths with spaces
+// working without quotes; when no prefix exists, the first word is the program
+// and the rest are arguments.
+static void SplitCommandLine(const WCHAR* cmdLine, WCHAR* program, DWORD progSize,
+                             WCHAR* args, DWORD argsSize) {
+    const WCHAR* t = cmdLine;
+    const WCHAR* best = NULL;
+    size_t progLen = 0;
+
+    if (!program || progSize == 0) return;
+    program[0] = L'\0';
+    if (args && argsSize) args[0] = L'\0';
+    if (!cmdLine) return;
+
+    while (*t == L' ' || *t == L'\t') t++;
+
+    if (*t == L'"') {
+        // A quoted program ends at the matching quote
+        const WCHAR* q = t + 1;
+        while (*q && *q != L'"') q++;
+        if (*q == L'"') progLen = (size_t)(q - t) + 1;
+    }
+
+    if (progLen == 0) {
+        // Longest prefix that exists: try every space-separated prefix
+        const WCHAR* p = t;
+
+        while (*p) {
+            if (*p == L' ' || *p == L'\t') {
+                WCHAR candidate[MAX_COMMAND_LEN];
+                size_t len = (size_t)(p - t);
+
+                while (len > 0 && (t[len - 1] == L' ' || t[len - 1] == L'\t')) len--;
+                if (len < MAX_COMMAND_LEN) {
+                    CopyMemory(candidate, t, len * sizeof(WCHAR));
+                    candidate[len] = L'\0';
+                    if (PathExists(candidate)) best = t + len;
+                }
+            }
+            p++;
+        }
+
+        if (best) {
+            progLen = (size_t)(best - t);
+        } else {
+            p = t;
+            while (*p && *p != L' ' && *p != L'\t') p++;
+            progLen = (size_t)(p - t);
+        }
+    }
+
+    // Copy the program without the quotes, then everything after it
+    {
+        const WCHAR* src = t;
+        size_t len = progLen;
+
+        if (len >= 2 && src[0] == L'"' && src[len - 1] == L'"') {
+            src++;
+            len -= 2;
+        } else {
+            while (len > 0 && (src[len - 1] == L' ' || src[len - 1] == L'\t')) len--;
+        }
+
+        if (len >= progSize) len = progSize - 1;
+        CopyMemory(program, src, len * sizeof(WCHAR));
+        program[len] = L'\0';
+    }
+
+    if (args && argsSize) {
+        const WCHAR* p = t + progLen;
+        size_t len;
+
+        while (*p == L' ' || *p == L'\t') p++;
+        len = wcslen(p);
+        if (len >= argsSize) len = argsSize - 1;
+        CopyMemory(args, p, len * sizeof(WCHAR));
+        args[len] = L'\0';
+    }
+}
+
+// Join the program and its arguments into the single line the edit dialog
+// shows: the program is quoted when it contains a space, so the value can be
+// split again without guessing.
+static void JoinCommandLine(const WCHAR* program, const WCHAR* args,
+                            WCHAR* out, DWORD outSize) {
+    WCHAR text[MAX_COMMAND_LEN];
+
+    if (!program || !*program) {
+        wcsncpy_s(out, outSize, L"", _TRUNCATE);
+        return;
+    }
+
+    if (wcschr(program, L' ')) {
+        swprintf(text, MAX_COMMAND_LEN, L"\"%ls\"", program);
+    } else {
+        wcsncpy_s(text, MAX_COMMAND_LEN, program, _TRUNCATE);
+    }
+
+    if (args && *args) {
+        size_t len = wcslen(text);
+        if (len + 1 < MAX_COMMAND_LEN) {
+            text[len] = L' ';
+            text[len + 1] = L'\0';
+            wcsncat_s(text, MAX_COMMAND_LEN, args, _TRUNCATE);
+        }
+    }
+
+    wcsncpy_s(out, outSize, text, _TRUNCATE);
+}
+
+// Re-resolve the command line and the icon of a program and cache both in its
+// state.  The raw text stays in prog->path / prog->icon for the file, the main
+// list and the edit dialog; resolvedProgram / resolvedArgs / resolvedIcon are
+// what launching, the existence check and the icons use.
+//
+// The program part is looked up on the search path when it is not an existing
+// file and carries no separator, so "scoopx JPEGView" resolves to the scoopx
+// shim next to it with JPEGView as its argument.
 void ResolveProgramPaths(ProgramConfig* prog) {
-    ResolveFieldIfNeeded(prog->path, prog->resolvedPath, MAX_PATH_LEN);
+    WCHAR expanded[MAX_COMMAND_LEN];
+    WCHAR program[MAX_PATH_LEN];
+    WCHAR args[MAX_PARAM_LEN];
+
+    ResolveFieldIfNeeded(prog->path, expanded, MAX_COMMAND_LEN);
     ResolveFieldIfNeeded(prog->icon, prog->resolvedIcon, MAX_PATH_LEN);
+
+    SplitCommandLine(expanded, program, MAX_PATH_LEN, args, MAX_PARAM_LEN);
 
     // Only a name without a separator can be searched for; anything else stays
     // as written and the callers report it as missing
-    if (prog->resolvedPath[0]) {
-        ResolveBareCommand(prog->resolvedPath, prog->resolvedPath, MAX_PATH_LEN);
+    if (program[0]) {
+        ResolveBareCommand(program, program, MAX_PATH_LEN);
     }
-    if (prog->resolvedIcon[0]) {
+
+    wcscpy_s(prog->resolvedProgram, MAX_PATH_LEN, program);
+    wcscpy_s(prog->resolvedArgs, MAX_PARAM_LEN, args);
+
+    if (!prog->resolvedIcon[0] && prog->resolvedProgram[0]) {
+        // No Icon key: the icon of the program itself is what the user expects
+        swprintf(prog->resolvedIcon, MAX_PATH_LEN, L"%ls,0", prog->resolvedProgram);
+    } else if (prog->resolvedIcon[0]) {
         ResolveIconFilePart(prog->resolvedIcon, MAX_PATH_LEN);
     }
 
     prog->resolved = TRUE;
 }
 
-// Resolved value for launching / icon extraction.  LoadPrograms() and the edit
+// Resolved values for launching / icon extraction.  LoadPrograms() and the edit
 // dialog's OK button both refresh the cache, so these normally just read it.
 const WCHAR* ProgramPath(ProgramConfig* prog) {
     if (!prog->resolved) ResolveProgramPaths(prog);
-    return prog->resolvedPath;
+    return prog->resolvedProgram;
+}
+
+const WCHAR* ProgramArgs(ProgramConfig* prog) {
+    if (!prog->resolved) ResolveProgramPaths(prog);
+    return prog->resolvedArgs;
 }
 
 const WCHAR* ProgramIcon(ProgramConfig* prog) {
     if (!prog->resolved) ResolveProgramPaths(prog);
     return prog->resolvedIcon;
 }
+
 
 // INI file parser - single read, in-memory parse (replaces per-field GetPrivateProfile API calls)
 #define INI_MAX_ENTRIES 4096
@@ -1315,10 +1457,13 @@ void LoadSettings() {
     if (g_settings.winWidth < DPI_SCALE(400)) g_settings.winWidth = DPI_SCALE(800);
     if (g_settings.winHeight < DPI_SCALE(300)) g_settings.winHeight = DPI_SCALE(600);
     
-    // Load column widths. Configurations written by older versions still contain
-    // the removed "Main" column, so a 9-value string is mapped without it.
+    // Load column widths.  Configurations written by older versions still hold
+    // a "Param" column (and, before that, a "Main" one), so only the widths of
+    // the columns that are still shown are taken, from both sides of the list
+    // that is gone: the old order was icon, name, path, param, start, mode,
+    // window, types.
     WCHAR columnStr[512] = {0};
-    GetPrivateProfileStringW(L"Settings", L"Column", L"24,150,200,100,150,60,60,150,",
+    GetPrivateProfileStringW(L"Settings", L"Column", L"24,150,320,150,60,60,150,",
                              columnStr, 512, g_datPath);
 
     int widths[16] = {0};
@@ -1330,15 +1475,20 @@ void LoadSettings() {
         token = wcstok(NULL, L",", &context);
     }
 
-    const int legacyMainColumn = 7;
-    for (int i = 0; i < 8; i++) {
-        int src = (n > 8 && i >= legacyMainColumn) ? i + 1 : i;
-        g_settings.columnWidths[i] = src < n ? widths[src] : 0;
+    // Old index of each column still shown; the Param column in between is
+    // dropped, and a "Main" column (index 7) had already been dropped before
+    static const int legacyIndex[]
+        = {0, 1, 2, 4, 5, 6, 7};     // icon, name, command, start, mode, window, types
+
+    for (int i = 0; i < LISTVIEW_COLUMNS; i++) {
+        int src = legacyIndex[i] + (n > 8 && legacyIndex[i] >= 7 ? 1 : 0);
+        g_settings.columnWidths[i] = (src < n && widths[src] > 0) ? widths[src] : 0;
     }
 
-    // Default column widths
-    int defaults[8] = {24, 150, 200, 100, 150, 60, 60, 150};
-    for (int i = 0; i < 8; i++) {
+    // Default column widths; the command column takes the room the removed
+    // parameter column used to have
+    int defaults[LISTVIEW_COLUMNS] = {24, 150, 320, 150, 60, 60, 150};
+    for (int i = 0; i < LISTVIEW_COLUMNS; i++) {
         if (g_settings.columnWidths[i] <= 0) {
             g_settings.columnWidths[i] = defaults[i];
         }
@@ -1361,7 +1511,7 @@ void SaveSettings() {
     // Save column widths
     WCHAR columnStr[512] = {0};
     WCHAR temp[32];
-    for (int i = 0; i < 8; i++) {
+    for (int i = 0; i < LISTVIEW_COLUMNS; i++) {
         int width = (int)SendMessageW(g_hListView, LVM_GETCOLUMNWIDTH, i, 0);
         if (width > 0) {
             swprintf(temp, 32, L"%d,", width);
@@ -1490,8 +1640,10 @@ static void MakeProgramNameUnique(WCHAR* name, int ignoreIndex) {
     }
 }
 
-// Name and Main belong to the old numbered format: recognized so that they are
-// dropped instead of being carried over as unknown keys.
+// Name and Main belong to the old numbered format, Param to the format that
+// had a separate argument field: all three are recognized so that they are
+// read (Param is joined into Path) instead of being carried over as unknown
+// keys.
 static BOOL IsKnownProgramKey(const WCHAR* key) {
     static const WCHAR* const known[] = {
         L"Name", L"Path", L"Param", L"Start", L"Icon", L"Type", L"Mode", L"Window", L"Main"
@@ -1580,21 +1732,29 @@ static void LoadProgramFromSection(ProgramConfig* prog, IniFile* ini, const WCHA
     CopyField(prog->name, MAX_NAME_LEN, val);
     SanitizeProgramName(prog->name);
 
-    CopyField(prog->path, MAX_PATH_LEN, path);
-    if (param) CopyField(prog->param, MAX_PARAM_LEN, param);
+    // Path and the Param key of older versions describe one command line: they
+    // are joined here, so every section ends up with a single value and files
+    // written by older versions lose nothing.
+    if (param && *param) {
+        WCHAR joined[MAX_COMMAND_LEN];
+        swprintf(joined, MAX_COMMAND_LEN, L"%ls %ls", path, param);
+        CopyField(prog->path, MAX_COMMAND_LEN, joined);
+    } else {
+        CopyField(prog->path, MAX_COMMAND_LEN, path);
+    }
     if (start) CopyField(prog->start, MAX_PATH_LEN, start);
     if (icon)  CopyField(prog->icon, MAX_PATH_LEN, icon);
     if (type)  CopyField(prog->type, MAX_TYPE_LEN, type);
 
     // Parsing is where $(...) is resolved: the command output is cached in
-    // resolvedPath / resolvedIcon, while prog->path / prog->icon keep the raw
+    // resolved* fields, while prog->path / prog->icon keep the raw
     // text for the file, the main list and the edit dialog.  A value without
     // "$(" or "%" is copied verbatim, so plain paths cost nothing.
     ResolveProgramPaths(prog);
 
     // An empty section name gets a fallback name from the resolved path
     if (prog->name[0] == L'\0') {
-        ProgramNameFromPath(prog->resolvedPath, prog->name, MAX_NAME_LEN);
+        ProgramNameFromPath(prog->resolvedProgram, prog->name, MAX_NAME_LEN);
     }
 
     // A value equal to the default is not worth a line in the file
@@ -1738,7 +1898,6 @@ static BOOL AppendProgramSection(TextBuf* tb, const ProgramConfig* prog) {
     if (!TextBufAppend(tb, header)) return FALSE;
     if (!TextBufAppend(tb, prog->comments)) return FALSE;
     if (!TextBufAppendKey(tb, L"Path", prog->path)) return FALSE;
-    if (wcslen(prog->param) > 0 && !TextBufAppendKey(tb, L"Param", prog->param)) return FALSE;
     if (wcslen(prog->start) > 0 && !TextBufAppendKey(tb, L"Start", prog->start)) return FALSE;
     if (wcslen(prog->icon) > 0 && !TextBufAppendKey(tb, L"Icon", prog->icon)) return FALSE;
     if (prog->mode != MODE_INHERIT && !TextBufAppendKey(tb, L"Mode", ModeName(prog->mode))) return FALSE;
@@ -2381,10 +2540,10 @@ void InitListView(HWND hwnd) {
     col.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_FMT;
     col.fmt = LVCFMT_LEFT;
     
-    const WCHAR* headers[] = {L"图标", L"名称", L"路径", L"参数", L"启动路径",
+    const WCHAR* headers[] = {L"图标", L"名称", L"命令", L"启动路径",
                               L"打开方式", L"窗口模式", L"关联扩展名"};
 
-    for (int i = 0; i < 8; i++) {
+    for (int i = 0; i < LISTVIEW_COLUMNS; i++) {
         col.pszText = (LPWSTR)headers[i];
         col.cx = g_settings.columnWidths[i];
         SendMessageW(g_hListView, LVM_INSERTCOLUMNW, i, (LPARAM)&col);
@@ -2408,17 +2567,16 @@ void UpdateListViewRow(int row) {
 
     ListView_SetItemText(g_hListView, row, 1, prog->name);
     ListView_SetItemText(g_hListView, row, 2, prog->path);
-    ListView_SetItemText(g_hListView, row, 3, prog->param);
-    ListView_SetItemText(g_hListView, row, 4, prog->start);
+    ListView_SetItemText(g_hListView, row, 3, prog->start);
 
     int mode = ProgramMode(prog);
-    ListView_SetItemText(g_hListView, row, 5, mode == MODE_MERGE ? L"合并" : L"独立");
+    ListView_SetItemText(g_hListView, row, 4, mode == MODE_MERGE ? L"合并" : L"独立");
 
     int window = ProgramWindow(prog);
-    ListView_SetItemText(g_hListView, row, 6, window == WINDOW_NORMAL ? L"常规"
+    ListView_SetItemText(g_hListView, row, 5, window == WINDOW_NORMAL ? L"常规"
                         : (window == WINDOW_MAX ? L"最大化" : L"最小化"));
 
-    ListView_SetItemText(g_hListView, row, 7, prog->type);
+    ListView_SetItemText(g_hListView, row, 6, prog->type);
 }
 
 // Add a program row to the ListView without its icon.  Extracting the icon is
@@ -2706,8 +2864,18 @@ LRESULT CALLBACK EditDialogSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                     ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
                     
                     if (GetOpenFileNameW(&ofn)) {
-                        SetDlgItemTextW(hwnd, IDD_EDIT_PATH, fileName);
-                        
+                        // The command field may already hold arguments: keep them
+                        // and only swap the program part
+                        WCHAR current[MAX_COMMAND_LEN];
+                        WCHAR program[MAX_PATH_LEN];
+                        WCHAR args[MAX_PARAM_LEN];
+                        WCHAR joined[MAX_COMMAND_LEN];
+
+                        GetDlgItemTextW(hwnd, IDD_EDIT_PATH, current, MAX_COMMAND_LEN);
+                        SplitCommandLine(current, program, MAX_PATH_LEN, args, MAX_PARAM_LEN);
+                        JoinCommandLine(fileName, args, joined, MAX_COMMAND_LEN);
+                        SetDlgItemTextW(hwnd, IDD_EDIT_PATH, joined);
+
                         // Auto-fill icon file if empty
                         WCHAR iconFile[MAX_PATH_LEN];
                         GetDlgItemTextW(hwnd, IDD_EDIT_ICON_FILE, iconFile, MAX_PATH_LEN);
@@ -2770,8 +2938,7 @@ LRESULT CALLBACK EditDialogSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                     ProgramConfig prog = {0};
                     
                     GetDlgItemTextW(hwnd, IDD_EDIT_NAME, prog.name, MAX_NAME_LEN);
-                    GetDlgItemTextW(hwnd, IDD_EDIT_PATH, prog.path, MAX_PATH_LEN);
-                    GetDlgItemTextW(hwnd, IDD_EDIT_PARAM, prog.param, MAX_PARAM_LEN);
+                    GetDlgItemTextW(hwnd, IDD_EDIT_PATH, prog.path, MAX_COMMAND_LEN);
                     GetDlgItemTextW(hwnd, IDD_EDIT_START, prog.start, MAX_PATH_LEN);
                     GetDlgItemTextW(hwnd, IDD_EDIT_TYPE, prog.type, MAX_TYPE_LEN);
                     
@@ -2786,7 +2953,7 @@ LRESULT CALLBACK EditDialogSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                     prog.window = (int)SendDlgItemMessageW(hwnd, IDD_COMBO_WINDOW, CB_GETCURSEL, 0, 0);
 
                     if (wcslen(prog.path) == 0) {
-                        MessageBoxW(hwnd, L"路径不能为空！", L"错误", MB_OK | MB_ICONERROR);
+                        MessageBoxW(hwnd, L"命令不能为空！", L"错误", MB_OK | MB_ICONERROR);
                         return 0;
                     }
 
@@ -2889,11 +3056,11 @@ void ShowEditDialog(HWND parent, int index) {
     int iconListH = iconSize + DPI_SCALE(24);
     // Extension edit: 3-line multiline edit
     int typeH = editH * 3 + DPI_SCALE(8);
-    // Dialog client height: 7 single-line rows, then the icon list, the
+    // Dialog client height: 6 single-line rows, then the icon list, the
     // extension edit, a gap, the button row and the bottom margin.
     // The OK/Cancel buttons are anchored to the bottom of the dialog below.
     int clientH = margin
-                + spacing * 7
+                + spacing * 6
                 + iconListH + DPI_SCALE(5)
                 + typeH
                 + DPI_SCALE(10)
@@ -2935,18 +3102,12 @@ void ShowEditDialog(HWND parent, int index) {
         lx + labelWidth, y, editWidth, editH, hwnd, (HMENU)IDD_EDIT_NAME, g_hInst, NULL);
     y += spacing;
     
-    // 路径
-    CreateWindowW(L"STATIC", L"路径:", WS_CHILD | WS_VISIBLE, lx, y, labelWidth, editH, hwnd, NULL, g_hInst, NULL);
+    // 命令（程序 + 参数写在同一行）
+    CreateWindowW(L"STATIC", L"命令:", WS_CHILD | WS_VISIBLE, lx, y, labelWidth, editH, hwnd, NULL, g_hInst, NULL);
     CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
         lx + labelWidth, y, editWidth - browseW - DPI_SCALE(5), editH, hwnd, (HMENU)IDD_EDIT_PATH, g_hInst, NULL);
     CreateWindowW(L"BUTTON", L"浏览...", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
         lx + labelWidth + editWidth - browseW, y, browseW, editH, hwnd, (HMENU)IDD_BTN_BROWSE_PATH, g_hInst, NULL);
-    y += spacing;
-    
-    // 参数
-    CreateWindowW(L"STATIC", L"参数:", WS_CHILD | WS_VISIBLE, lx, y, labelWidth, editH, hwnd, NULL, g_hInst, NULL);
-    CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
-        lx + labelWidth, y, editWidth, editH, hwnd, (HMENU)IDD_EDIT_PARAM, g_hInst, NULL);
     y += spacing;
     
     // 启动路径
@@ -3013,7 +3174,6 @@ void ShowEditDialog(HWND parent, int index) {
         ProgramConfig* prog = &g_programs[index];
         SetDlgItemTextW(hwnd, IDD_EDIT_NAME, prog->name);
         SetDlgItemTextW(hwnd, IDD_EDIT_PATH, prog->path);
-        SetDlgItemTextW(hwnd, IDD_EDIT_PARAM, prog->param);
         SetDlgItemTextW(hwnd, IDD_EDIT_START, prog->start);
         SetDlgItemTextW(hwnd, IDD_EDIT_TYPE, prog->type);
         SendDlgItemMessageW(hwnd, IDD_COMBO_MODE, CB_SETCURSEL, ProgramMode(prog), 0);
@@ -3767,16 +3927,18 @@ static BOOL ExpandParamPlaceholders(const WCHAR* param, WCHAR** files, int fileC
 void ExecuteProgram(ProgramConfig* prog, WCHAR** files, int fileCount) {
     WCHAR expandedPath[MAX_PATH_LEN];
     WCHAR expandedStart[MAX_PATH_LEN];
-    WCHAR expandedParam[MAX_PARAM_LEN];
-    WCHAR paramLine[MAX_PATH_LEN * 4];
+    WCHAR baseArgs[MAX_PARAM_LEN];
+    WCHAR argsLine[MAX_PATH_LEN * 4];
     BOOL usesPlaceholders;
     
     wcscpy_s(expandedPath, MAX_PATH_LEN, ProgramPath(prog));
     ExpandEnvStrings(prog->start, expandedStart, MAX_PATH_LEN);
-    ExpandEnvStrings(prog->param, expandedParam, MAX_PARAM_LEN);
 
-    // %ENV% and $(...) are already expanded, so this pass only sees plain text
-    usesPlaceholders = ParamUsesPlaceholders(expandedParam);
+    // The arguments of the command line; %ENV% and $(...) are already expanded
+    // by ResolveProgramPaths, so this is the plain text the placeholders see
+    ExpandEnvStrings(ProgramArgs(prog), baseArgs, MAX_PARAM_LEN);
+
+    usesPlaceholders = ParamUsesPlaceholders(baseArgs);
     
     // Determine window state
     int nShowCmd = SW_SHOWNORMAL;
@@ -3793,15 +3955,15 @@ void ExecuteProgram(ProgramConfig* prog, WCHAR** files, int fileCount) {
             oneFile[0] = files[i];
 
             if (usesPlaceholders) {
-                if (!ExpandParamPlaceholders(expandedParam, oneFile, 1,
-                                             paramLine, MAX_PATH_LEN * 4)) {
+                if (!ExpandParamPlaceholders(baseArgs, oneFile, 1,
+                                             argsLine, MAX_PATH_LEN * 4)) {
                     MessageBoxW(NULL, L"启动参数太长，无法生成命令行！", L"错误", MB_OK | MB_ICONERROR);
                     return;
                 }
-                swprintf(cmdLine, MAX_PATH_LEN * 4, L"\"%s\" %s", expandedPath, paramLine);
+                swprintf(cmdLine, MAX_PATH_LEN * 4, L"\"%s\" %s", expandedPath, argsLine);
             } else {
                 swprintf(cmdLine, MAX_PATH_LEN * 4, L"\"%s\" %s \"%s\"", 
-                    expandedPath, expandedParam, files[i]);
+                    expandedPath, baseArgs, files[i]);
             }
             
             if (!LaunchProcess(cmdLine, expandedPath, expandedStart, nShowCmd)) {
@@ -3815,14 +3977,14 @@ void ExecuteProgram(ProgramConfig* prog, WCHAR** files, int fileCount) {
         WCHAR cmdLine[MAX_PATH_LEN * 4] = {0};
         
         if (usesPlaceholders) {
-            if (!ExpandParamPlaceholders(expandedParam, files, fileCount,
-                                         paramLine, MAX_PATH_LEN * 4)) {
+            if (!ExpandParamPlaceholders(baseArgs, files, fileCount,
+                                         argsLine, MAX_PATH_LEN * 4)) {
                 MessageBoxW(NULL, L"启动参数太长，无法生成命令行！", L"错误", MB_OK | MB_ICONERROR);
                 return;
             }
-            swprintf(cmdLine, MAX_PATH_LEN * 4, L"\"%s\" %s", expandedPath, paramLine);
+            swprintf(cmdLine, MAX_PATH_LEN * 4, L"\"%s\" %s", expandedPath, argsLine);
         } else {
-            swprintf(cmdLine, MAX_PATH_LEN * 4, L"\"%s\" %s", expandedPath, expandedParam);
+            swprintf(cmdLine, MAX_PATH_LEN * 4, L"\"%s\" %s", expandedPath, baseArgs);
 
             for (int i = 0; i < fileCount; i++) {
                 wcscat_s(cmdLine, MAX_PATH_LEN * 4, L" \"");
