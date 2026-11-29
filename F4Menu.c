@@ -3657,6 +3657,40 @@ static BOOL LaunchProcess(const WCHAR* cmdLine, const WCHAR* path,
 // still use the script name cmd.exe gives it.
 // ---------------------------------------------------------------------------
 
+// Append one string, reporting FALSE when it does not fit instead of
+// truncating the command line silently.
+static BOOL AppendText(WCHAR* dst, DWORD size, DWORD* pos, const WCHAR* text, DWORD count) {
+    if (count == 0) return TRUE;
+    if (*pos + count >= size) return FALSE;
+
+    CopyMemory(dst + *pos, text, (size_t)count * sizeof(WCHAR));
+    *pos += count;
+    dst[*pos] = L'\0';
+    return TRUE;
+}
+
+// Leading and trailing separator of one appended value: a plain space between
+// two values, nothing at the very start and nothing after the last one.
+static BOOL AppendSeparated(WCHAR* dst, DWORD size, DWORD* pos, BOOL* first) {
+    if (*first) {
+        *first = FALSE;
+        return TRUE;
+    }
+    return AppendText(dst, size, pos, L" ", 1);
+}
+
+// One file, quoted.  Used for %1 ... %9 and for the entries of %*.
+static BOOL AppendQuotedFile(WCHAR* dst, DWORD size, DWORD* pos, const WCHAR* file) {
+    DWORD len;
+
+    if (!file || !*file) return TRUE;
+
+    len = (DWORD)wcslen(file);
+    if (!AppendText(dst, size, pos, L"\"", 1)) return FALSE;
+    if (!AppendText(dst, size, pos, file, len)) return FALSE;
+    return AppendText(dst, size, pos, L"\"", 1);
+}
+
 // TRUE when Param places the files itself; the file list is then not appended
 // a second time at the end of the command line.
 BOOL ParamUsesPlaceholders(const WCHAR* param) {
@@ -3671,56 +3705,41 @@ BOOL ParamUsesPlaceholders(const WCHAR* param) {
     return FALSE;
 }
 
-// Everything %* stands for, as one quoted, space separated list:
-// `"a.txt" "b.txt"`.  FALSE when the text does not fit.
-static BOOL AppendQuotedFiles(WCHAR* dst, DWORD size, WCHAR** files, int fileCount) {
-    for (int i = 0; i < fileCount; i++) {
-        size_t len = wcslen(dst);
-        int need;
-
-        if (!files[i] || !*files[i]) continue;
-
-        need = swprintf(dst + len, (int)(size - len), L"%ls\"%ls\"",
-                        len > 0 ? L" " : L"", files[i]);
-        if (need < 0 || (DWORD)need >= size - len) return FALSE;
-    }
-
-    return TRUE;
-}
-
-// Fill one Param value from the file list.  Returns FALSE when the result does
-// not fit, so the caller reports an error instead of starting the program with
-// a command line that lost its tail.
+// Fill one Param value from the file list.  FALSE when the result does not
+// fit, so the caller reports an error instead of starting the program with a
+// command line that lost its tail.
 static BOOL ExpandParamPlaceholders(const WCHAR* param, WCHAR** files, int fileCount,
                                     WCHAR* out, DWORD outSize) {
     DWORD pos = 0;
+    BOOL firstFile = TRUE;
     const WCHAR* p;
 
     out[0] = L'\0';
 
     for (p = param; *p; p++) {
         if (*p != L'%') {
-            if (pos + 1 >= outSize) return FALSE;
-            out[pos++] = *p;
+            if (!AppendText(out, outSize, &pos, p, 1)) return FALSE;
             continue;
         }
 
         if (p[1] == L'%') {                         // %% is one percent sign
-            if (pos + 1 >= outSize) return FALSE;
-            out[pos++] = L'%';
+            if (!AppendText(out, outSize, &pos, L"%", 1)) return FALSE;
             p++;
             continue;
         }
 
         if (p[1] == L'\0') {                        // a lone percent at the end
-            if (pos + 1 >= outSize) return FALSE;
-            out[pos++] = L'%';
+            if (!AppendText(out, outSize, &pos, p, 1)) return FALSE;
             continue;
         }
 
         if (p[1] == L'*') {
-            if (!AppendQuotedFiles(out, outSize, files, fileCount)) return FALSE;
-            pos = (DWORD)wcslen(out);
+            for (int i = 0; i < fileCount; i++) {
+                if (!files[i] || !*files[i]) continue;
+                if (!AppendSeparated(out, outSize, &pos, &firstFile)) return FALSE;
+                if (!AppendQuotedFile(out, outSize, &pos, files[i])) return FALSE;
+            }
+            firstFile = TRUE;       // the next value starts a new group
             p++;
             continue;
         }
@@ -3729,28 +3748,15 @@ static BOOL ExpandParamPlaceholders(const WCHAR* param, WCHAR** files, int fileC
             int index = p[1] - L'0';
 
             // A file that was not passed (%3 with two files) leaves nothing
-            if (index <= fileCount && files[index - 1] && *files[index - 1]) {
-                int need;
-
-                if (pos + 2 >= outSize) return FALSE;
-                out[pos++] = L'"';
-                out[pos] = L'\0';
-
-                need = swprintf(out + pos, (int)(outSize - pos), L"%ls", files[index - 1]);
-                if (need < 0 || (DWORD)need >= outSize - pos) return FALSE;
-                pos += (DWORD)need;
-
-                if (pos + 1 >= outSize) return FALSE;
-                out[pos++] = L'"';
-                out[pos] = L'\0';
+            if (index <= fileCount && !AppendQuotedFile(out, outSize, &pos, files[index - 1])) {
+                return FALSE;
             }
             p++;
             continue;
         }
 
         // A percent sign that starts nothing known is kept as written (%0 too)
-        if (pos + 1 >= outSize) return FALSE;
-        out[pos++] = *p;
+        if (!AppendText(out, outSize, &pos, p, 1)) return FALSE;
     }
 
     out[pos] = L'\0';
@@ -3789,8 +3795,7 @@ void ExecuteProgram(ProgramConfig* prog, WCHAR** files, int fileCount) {
             if (usesPlaceholders) {
                 if (!ExpandParamPlaceholders(expandedParam, oneFile, 1,
                                              paramLine, MAX_PATH_LEN * 4)) {
-                    MessageBoxW(NULL, L"启动参数太长，无法为文件 %s 生成命令行！",
-                                L"错误", MB_OK | MB_ICONERROR);
+                    MessageBoxW(NULL, L"启动参数太长，无法生成命令行！", L"错误", MB_OK | MB_ICONERROR);
                     return;
                 }
                 swprintf(cmdLine, MAX_PATH_LEN * 4, L"\"%s\" %s", expandedPath, paramLine);
@@ -3812,8 +3817,7 @@ void ExecuteProgram(ProgramConfig* prog, WCHAR** files, int fileCount) {
         if (usesPlaceholders) {
             if (!ExpandParamPlaceholders(expandedParam, files, fileCount,
                                          paramLine, MAX_PATH_LEN * 4)) {
-                MessageBoxW(NULL, L"启动参数太长，无法生成命令行！",
-                            L"错误", MB_OK | MB_ICONERROR);
+                MessageBoxW(NULL, L"启动参数太长，无法生成命令行！", L"错误", MB_OK | MB_ICONERROR);
                 return;
             }
             swprintf(cmdLine, MAX_PATH_LEN * 4, L"\"%s\" %s", expandedPath, paramLine);
