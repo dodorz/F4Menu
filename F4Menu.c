@@ -184,6 +184,7 @@ void ResolvePathString(const WCHAR* src, WCHAR* dst, DWORD dstSize);
 void ResolveProgramPaths(ProgramConfig* prog);
 const WCHAR* ProgramPath(ProgramConfig* prog);
 const WCHAR* ProgramIcon(ProgramConfig* prog);
+static BOOL PathExists(const WCHAR* path);
 BOOL GetExeProductName(const WCHAR* exePath, WCHAR* name, DWORD nameSize);
 void AddProgramFromFilePath(HWND hwnd, const WCHAR* exePath);
 
@@ -609,6 +610,295 @@ static BOOL SubstitutionsBalanced(const WCHAR* s) {
     return TRUE;
 }
 
+// ---------------------------------------------------------------------------
+// Bare command names
+//
+// A Path value is normally a complete path, but a bare command name such as
+// "notepad" or "scoopx" is accepted as well: it is looked up the way the shell
+// does - the current directory, the directory F4Menu runs from, then every PATH
+// entry and finally the system directories - trying the extensions of PATHEXT
+// (or the built-in list when there is none).  "scoopx" therefore resolves to the
+// scoopx.bat shim next to it, and "notepad" to notepad.exe.
+//
+// The lookup only runs while the value is not an existing file, and its answer
+// replaces the value for everything downstream: the existence test behind the
+// greyed-out menu items, the icon source and the launch itself.
+// ---------------------------------------------------------------------------
+#define SEARCH_MAX_WAIT_MS   200    // a dead network drive on PATH must not stall the menu
+#define SEARCH_MAX_DIRS      256    // directories examined at most
+#define SEARCH_MAX_EXTS      16     // PATHEXT entries examined at most
+#define SEARCH_EXT_LEN       16     // characters per extension
+
+// The list cmd.exe falls back to when PATHEXT is missing.  A 32/64-bit pair in
+// one directory resolves to the architecture of the running process, so the x86
+// variant comes last - and a 32-bit build never tries it.
+static const WCHAR* g_defaultExts[] = {
+    L".com", L".exe", L".bat", L".cmd",
+#ifdef _M_IX86
+    NULL
+#else
+    L".x86"
+#endif
+};
+#define DEFAULT_EXT_COUNT (sizeof(g_defaultExts) / sizeof(g_defaultExts[0]))
+
+// TRUE for a value the shell would have searched for rather than a path to open
+static BOOL HasPathSeparator(const WCHAR* value) {
+    return wcschr(value, L'\\') != NULL || wcschr(value, L'/') != NULL ||
+           wcschr(value, L':') != NULL;
+}
+
+// TRUE when the name already ends in one of the extensions the search adds; such
+// a name is probed as written instead of with every extension appended
+static BOOL HasCommandExtension(const WCHAR* name,
+                                WCHAR exts[][SEARCH_EXT_LEN], int extCount) {
+    const WCHAR* dot = wcsrchr(name, L'.');
+
+    if (!dot || dot == name) return FALSE;
+
+    for (int i = 0; i < extCount; i++) {
+        if (_wcsicmp(exts[i], dot) == 0) return TRUE;
+    }
+
+    return FALSE;
+}
+
+// Copy of an environment variable, sized from what the variable says it holds.
+// A PATH longer than any fixed buffer therefore still works, and the caller
+// frees the result with HeapFree.
+static WCHAR* DupEnvironmentW(const WCHAR* name) {
+    DWORD size = 512;
+
+    for (;;) {
+        WCHAR* buffer = (WCHAR*)HeapAlloc(GetProcessHeap(), 0, (size_t)size * sizeof(WCHAR));
+        DWORD len;
+
+        if (!buffer) return NULL;
+
+        len = GetEnvironmentVariableW(name, buffer, size);
+        if (len == 0) {
+            HeapFree(GetProcessHeap(), 0, buffer);
+            return NULL;
+        }
+        if (len < size) return buffer;
+
+        // The buffer was too small: 'len' is the size that is needed
+        HeapFree(GetProcessHeap(), 0, buffer);
+        size = len + 1;
+    }
+}
+
+// Append one directory to the probe list, dropping the quotes, the padding and
+// the trailing separator a PATH entry or a hand written value may carry.  A
+// drive root ("C:\") keeps its separator.
+static void AddSearchDir(WCHAR* list, int* count, const WCHAR* dir) {
+    WCHAR* slot;
+    size_t len;
+
+    if (!dir || *count >= SEARCH_MAX_DIRS) return;
+
+    while (*dir == L' ' || *dir == L'\t') dir++;
+    len = wcslen(dir);
+    while (len > 0 && (dir[len - 1] == L' ' || dir[len - 1] == L'\t')) len--;
+    if (len >= 2 && dir[0] == L'"' && dir[len - 1] == L'"') {
+        dir++;
+        len -= 2;
+    }
+    if (len == 0) return;
+    if (len >= MAX_PATH_LEN) len = MAX_PATH_LEN - 1;
+
+    slot = list + (size_t)(*count) * MAX_PATH_LEN;
+    CopyMemory(slot, dir, len * sizeof(WCHAR));
+    slot[len] = L'\0';
+
+    while (len > 3 && (slot[len - 1] == L'\\' || slot[len - 1] == L'/')) {
+        slot[--len] = L'\0';
+    }
+
+    (*count)++;
+}
+
+// Pick the extensions to append from PATHEXT, falling back to the built-in list
+static void BuildSearchExtensions(WCHAR exts[][SEARCH_EXT_LEN], int* extCount) {
+    WCHAR* pathext = DupEnvironmentW(L"PATHEXT");
+
+    *extCount = 0;
+
+    if (pathext) {
+        WCHAR* p = pathext;
+
+        while (*p && *extCount < SEARCH_MAX_EXTS) {
+            WCHAR* sep = wcschr(p, L';');
+
+            if (sep) *sep = L'\0';
+            if (*p == L'.' && wcslen(p) < SEARCH_EXT_LEN) {
+                wcscpy_s(exts[*extCount], SEARCH_EXT_LEN, p);
+                (*extCount)++;
+            }
+            if (!sep) break;
+            p = sep + 1;
+        }
+
+        HeapFree(GetProcessHeap(), 0, pathext);
+    }
+
+    if (*extCount == 0) {
+        for (size_t i = 0; i < DEFAULT_EXT_COUNT && *extCount < SEARCH_MAX_EXTS; i++) {
+            if (!g_defaultExts[i]) continue;
+            wcscpy_s(exts[*extCount], SEARCH_EXT_LEN, g_defaultExts[i]);
+            (*extCount)++;
+        }
+    }
+}
+
+// Collect the directories to probe: the current one, the application directory,
+// every PATH entry and the system directories.  'dirs' is one block of
+// SEARCH_MAX_DIRS * MAX_PATH_LEN characters owned by the caller.
+static void BuildSearchDirs(WCHAR* dirs, int* dirCount) {
+    WCHAR appPath[MAX_PATH_LEN];
+    WCHAR current[MAX_PATH_LEN];
+    WCHAR sysDir[MAX_PATH_LEN];
+    WCHAR winDir[MAX_PATH_LEN];
+    WCHAR* path;
+    WCHAR* p;
+
+    *dirCount = 0;
+
+    if (GetCurrentDirectoryW(MAX_PATH_LEN, current)) {
+        AddSearchDir(dirs, dirCount, current);
+    }
+
+    if (GetModuleFileNameW(NULL, appPath, MAX_PATH_LEN)) {
+        WCHAR* sep = wcsrchr(appPath, L'\\');
+        if (sep) {
+            *sep = L'\0';
+            AddSearchDir(dirs, dirCount, appPath);
+        }
+    }
+
+    // PATH entries cannot contain a semicolon themselves
+    path = DupEnvironmentW(L"PATH");
+    if (path) {
+        p = path;
+        while (*p && *dirCount < SEARCH_MAX_DIRS) {
+            WCHAR* sep = wcschr(p, L';');
+
+            if (sep) *sep = L'\0';
+            AddSearchDir(dirs, dirCount, p);
+            if (!sep) break;
+            p = sep + 1;
+        }
+        HeapFree(GetProcessHeap(), 0, path);
+    }
+
+    // The system directories, which PATH does not always list
+    if (GetSystemDirectoryW(sysDir, MAX_PATH_LEN)) {
+        AddSearchDir(dirs, dirCount, sysDir);
+    }
+    if (GetWindowsDirectoryW(winDir, MAX_PATH_LEN)) {
+        AddSearchDir(dirs, dirCount, winDir);
+    }
+}
+
+// Probe one directory.  'unreachable' is set when the directory itself cannot be
+// opened (a network drive that is gone); a directory that merely holds no match
+// is not an error, and neither is a PATH entry that does not exist.
+static BOOL TrySearchDir(const WCHAR* dir, const WCHAR* name,
+                         WCHAR exts[][SEARCH_EXT_LEN], int extCount,
+                         WCHAR* out, DWORD outSize, BOOL* unreachable) {
+    WCHAR candidate[MAX_PATH_LEN];
+    size_t dirLen = wcslen(dir);
+    DWORD attr;
+    BOOL asWritten = HasCommandExtension(name, exts, extCount);
+    int passes = asWritten ? 1 : extCount + 1;
+
+    *unreachable = FALSE;
+
+    attr = GetFileAttributesW(dir);
+    if (attr == INVALID_FILE_ATTRIBUTES) {
+        switch (GetLastError()) {
+            case ERROR_BAD_NETPATH:
+            case ERROR_NETNAME_DELETED:
+            case ERROR_NOT_READY:
+            case ERROR_DEV_NOT_EXIST:
+            case ERROR_SEM_TIMEOUT:
+            case ERROR_TIMEOUT:
+                *unreachable = TRUE;
+                break;
+            default:
+                break;
+        }
+        return FALSE;
+    }
+    if (!(attr & FILE_ATTRIBUTE_DIRECTORY)) return FALSE;
+
+    for (int pass = 0; pass < passes; pass++) {
+        // The last pass probes the name exactly as written, which covers
+        // extensions outside the list
+        const WCHAR* ext = (asWritten || pass == extCount) ? L"" : exts[pass];
+        size_t need = dirLen + 1 + wcslen(name) + wcslen(ext) + 1;
+
+        if (need > (size_t)MAX_PATH_LEN) continue;
+        swprintf(candidate, MAX_PATH_LEN, L"%ls\\%ls%ls", dir, name, ext);
+
+        if (PathExists(candidate)) {
+            wcsncpy_s(out, outSize, candidate, _TRUNCATE);
+            return TRUE;
+        }
+    }
+
+    return FALSE;
+}
+
+// Locate a bare command name.  Explicit paths are left alone - this is only for
+// values someone would expect the shell to search for.  On success 'out' receives
+// the full path, including the extension that was added.
+static BOOL SearchForCommand(const WCHAR* name, WCHAR* out, DWORD outSize) {
+    WCHAR* dirs;
+    WCHAR exts[SEARCH_MAX_EXTS][SEARCH_EXT_LEN];
+    int dirCount = 0;
+    int extCount = 0;
+    DWORD startTick;
+    BOOL found = FALSE;
+
+    if (!name || !*name || HasPathSeparator(name)) return FALSE;
+
+    dirs = (WCHAR*)HeapAlloc(GetProcessHeap(), 0,
+                             (size_t)SEARCH_MAX_DIRS * MAX_PATH_LEN * sizeof(WCHAR));
+    if (!dirs) return FALSE;
+
+    BuildSearchExtensions(exts, &extCount);
+    BuildSearchDirs(dirs, &dirCount);
+    startTick = GetTickCount();
+
+    for (int i = 0; i < dirCount; i++) {
+        BOOL unreachable = FALSE;
+
+        if (TrySearchDir(dirs + (size_t)i * MAX_PATH_LEN, name, exts, extCount,
+                         out, outSize, &unreachable)) {
+            found = TRUE;
+            break;
+        }
+
+        // An unreachable directory gets a short budget, so a detached network
+        // drive on PATH cannot freeze the popup menu
+        if (unreachable && GetTickCount() - startTick > SEARCH_MAX_WAIT_MS) break;
+    }
+
+    HeapFree(GetProcessHeap(), 0, dirs);
+    return found;
+}
+
+// Small helper for the callers: TRUE when the value names an existing file
+// (a bare name that the search could not resolve is reported as missing).
+static BOOL PathExists(const WCHAR* path) {
+    DWORD attr;
+
+    if (!path || !*path) return FALSE;
+    attr = GetFileAttributesW(path);
+    return attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY);
+}
+
 // Resolve one field only when it can actually change: a value without "$"
 // (and without "%") is copied verbatim, so ordinary paths cost nothing.
 static void ResolveFieldIfNeeded(const WCHAR* src, WCHAR* dst, DWORD dstSize) {
@@ -619,10 +909,51 @@ static void ResolveFieldIfNeeded(const WCHAR* src, WCHAR* dst, DWORD dstSize) {
     }
 }
 
+// A resolved value that still names no file, and that is a bare command name,
+// is looked up on the search path.  Anything else is returned unchanged.
+static void ResolveBareCommand(const WCHAR* value, WCHAR* toward, DWORD outSize) {
+    WCHAR found[MAX_PATH_LEN];
+
+    if (!PathExists(value) && value[0] && !HasPathSeparator(value) &&
+        SearchForCommand(value, found, MAX_PATH_LEN)) {
+        wcsncpy_s(toward, outSize, found, _TRUNCATE);
+    }
+}
+
+// The same for an icon value of the form "file,index": only the file part is
+// searched, the index that is selected in the dialog stays attached.
+static void ResolveIconFilePart(WCHAR* iconValue, DWORD size) {
+    WCHAR file[MAX_PATH_LEN];
+    WCHAR* comma;
+    WCHAR found[MAX_PATH_LEN];
+
+    wcsncpy_s(file, MAX_PATH_LEN, iconValue, _TRUNCATE);
+    comma = wcsrchr(file, L',');
+    if (comma) *comma = L'\0';
+
+    if (!file[0] || PathExists(file) || HasPathSeparator(file)) return;
+    if (!SearchForCommand(file, found, MAX_PATH_LEN)) return;
+
+    if (comma) swprintf(iconValue, size, L"%ls%ls", found, comma);
+    else wcsncpy_s(iconValue, size, found, _TRUNCATE);
+}
+
 // Re-resolve both path fields of a program and cache the result in its state.
+// A Path value that is not an existing file is looked up as a bare command name,
+// so "scoopx" ends up as the shim script next to it on the PATH.
 void ResolveProgramPaths(ProgramConfig* prog) {
     ResolveFieldIfNeeded(prog->path, prog->resolvedPath, MAX_PATH_LEN);
     ResolveFieldIfNeeded(prog->icon, prog->resolvedIcon, MAX_PATH_LEN);
+
+    // Only a name without a separator can be searched for; anything else stays
+    // as written and the callers report it as missing
+    if (prog->resolvedPath[0]) {
+        ResolveBareCommand(prog->resolvedPath, prog->resolvedPath, MAX_PATH_LEN);
+    }
+    if (prog->resolvedIcon[0]) {
+        ResolveIconFilePart(prog->resolvedIcon, MAX_PATH_LEN);
+    }
+
     prog->resolved = TRUE;
 }
 
@@ -2304,6 +2635,12 @@ static void ExtractAndShowIcons(HWND hDlg, const WCHAR* filePath) {
     // or a value from the program state (already resolved).
     WCHAR expandedPath[MAX_PATH_LEN];
     ResolveFieldIfNeeded(filePath, expandedPath, MAX_PATH_LEN);
+
+    // A bare name typed into the icon field is looked up like a Path value, so
+    // the preview works before the full path is known
+    if (expandedPath[0]) {
+        ResolveBareCommand(expandedPath, expandedPath, MAX_PATH_LEN);
+    }
     
     // Already showing this file: writing the icon field fires EN_CHANGE and
     // the callers then ask for the icons explicitly as well, so without this
@@ -3263,7 +3600,7 @@ static BOOL LaunchProcess(const WCHAR* cmdLine, const WCHAR* path,
     if (pathLen >= 5) {
         const WCHAR* ext = path + pathLen - 4;
         if ((_wcsicmp(ext, L".exe") == 0 || _wcsicmp(ext, L".com") == 0) &&
-            GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES) {
+            PathExists(path)) {
             // CreateProcessW may write into the command line buffer, so give
             // it a copy: the caller's string must stay intact for the shell
             // fallback below.
@@ -3408,8 +3745,7 @@ static void FillProgramsSubmenu(void) {
 
         WCHAR expandedPath[MAX_PATH_LEN];
         wcscpy_s(expandedPath, MAX_PATH_LEN, ProgramPath(&g_programs[i]));
-        mii.fState = (GetFileAttributesW(expandedPath) == INVALID_FILE_ATTRIBUTES)
-                        ? (MFS_DISABLED | MFS_GRAYED) : 0;
+        mii.fState = PathExists(expandedPath) ? 0 : (MFS_DISABLED | MFS_GRAYED);
         mii.hbmpItem = GetCachedIconBitmap(ProgramIcon(&g_programs[i]), g_menuIconSize);
 
         SetMenuItemInfoW(g_hSubMenuAll, i, TRUE, &mii);
@@ -3503,7 +3839,7 @@ void LaunchMode(int argc, WCHAR** argv) {
         
         WCHAR expandedPath[MAX_PATH_LEN];
         wcscpy_s(expandedPath, MAX_PATH_LEN, ProgramPath(&g_programs[progIdx]));
-        if (GetFileAttributesW(expandedPath) == INVALID_FILE_ATTRIBUTES) {
+        if (!PathExists(expandedPath)) {
             mii.fMask |= MIIM_STATE;
             mii.fState = MFS_DISABLED | MFS_GRAYED;
         }
