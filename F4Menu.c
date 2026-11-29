@@ -971,19 +971,19 @@ static void SplitCommandLine(const WCHAR* cmdLine, WCHAR* program, DWORD progSiz
     }
 
     if (progLen == 0) {
+        // Longest prefix that exists: try every space-separated prefix
         const WCHAR* p = t;
 
         while (*p) {
-            if (*p == L' ') {
+            if (*p == L' ' || *p == L'\t') {
                 WCHAR candidate[MAX_COMMAND_LEN];
                 size_t len = (size_t)(p - t);
 
+                while (len > 0 && (t[len - 1] == L' ' || t[len - 1] == L'\t')) len--;
                 if (len < MAX_COMMAND_LEN) {
                     CopyMemory(candidate, t, len * sizeof(WCHAR));
                     candidate[len] = L'\0';
-                    while (len > 0 && (candidate[len - 1] == L' ' || candidate[len - 1] == L'\t'))
-                        candidate[--len] = L'\0';
-                    if (PathExists(candidate)) { best = p; break; }
+                    if (PathExists(candidate)) best = t + len;
                 }
             }
             p++;
@@ -1463,7 +1463,7 @@ void LoadSettings() {
     // that is gone: the old order was icon, name, path, param, start, mode,
     // window, types.
     WCHAR columnStr[512] = {0};
-    GetPrivateProfileStringW(L"Settings", L"Column", L"24,150,200,100,150,60,60,150,",
+    GetPrivateProfileStringW(L"Settings", L"Column", L"24,150,320,150,60,60,150,",
                              columnStr, 512, g_datPath);
 
     int widths[16] = {0};
@@ -1485,7 +1485,8 @@ void LoadSettings() {
         g_settings.columnWidths[i] = (src < n && widths[src] > 0) ? widths[src] : 0;
     }
 
-    // Default column widths
+    // Default column widths; the command column takes the room the removed
+    // parameter column used to have
     int defaults[LISTVIEW_COLUMNS] = {24, 150, 320, 150, 60, 60, 150};
     for (int i = 0; i < LISTVIEW_COLUMNS; i++) {
         if (g_settings.columnWidths[i] <= 0) {
