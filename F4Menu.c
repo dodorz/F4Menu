@@ -3056,9 +3056,10 @@ void ShowEditDialog(HWND parent, int index) {
     int iconListH = iconSize + DPI_SCALE(24);
     // Extension edit: 3-line multiline edit
     int typeH = editH * 3 + DPI_SCALE(8);
-    // Dialog client height: 6 single-line rows, then the icon list, the
-    // extension edit, a gap, the button row and the bottom margin.
-    // The OK/Cancel buttons are anchored to the bottom of the dialog below.
+    // Dialog client height: 6 single-line rows (name, command, start, mode,
+    // window, icon file), then the icon preview row, the extension edit, a
+    // gap, the button row and the bottom margin.  The OK/Cancel buttons are
+    // anchored to the bottom of the dialog below.
     int clientH = margin
                 + spacing * 6
                 + iconListH + DPI_SCALE(5)
