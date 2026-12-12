@@ -33,7 +33,9 @@ jobs:
             cat > version.h << EOF
           #ifndef F4MENU_VERSION_H
           #define F4MENU_VERSION_H
-          #define F4MENU_VERSION_A L"$TAG"
+          // Narrow on purpose: the About dialog prints it with %S and the
+          // resource script uses it as a VALUE, both want a char* literal.
+          #define F4MENU_VERSION_A "$TAG"
           #define F4MENU_VER_MAJOR $MAJOR
           #define F4MENU_VER_MINOR $MINOR
           #define F4MENU_VER_PATCH $PATCH
