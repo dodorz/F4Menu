@@ -22,7 +22,12 @@
 #include <winver.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdarg.h>
 #include <wchar.h>
+
+// CRT-parsed command line (wide), see wWinMain
+extern int __argc;
+extern wchar_t** __wargv;
 
 #pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "shell32.lib")
@@ -31,13 +36,14 @@
 #pragma comment(lib, "version.lib")
 #pragma comment(lib, "delayimp.lib")
 
-// Launch mode only needs user32/gdi32/shell32: it builds a popup menu and
-// starts a process.  The common controls (ListView), the common dialogs and
-// the version API are used by the configuration mode only, so delay-loading
-// them keeps three DLLs out of the process that runs on every right-click.
-#pragma comment(linker, "/DELAYLOAD:comctl32.dll")
-#pragma comment(linker, "/DELAYLOAD:comdlg32.dll")
-#pragma comment(linker, "/DELAYLOAD:version.dll")
+// The launch path only needs user32/gdi32.  The common controls (ListView),
+// the common dialogs, the version API and shell32 (ShellExecuteExW, drag&drop,
+// SHGetFolderPathW) are used by the configuration mode and by the act of
+// starting a program, i.e. after the menu has been dismissed.  F4Menu.vcxproj
+// delay-loads those DLLs (/DELAYLOAD), which keeps shcore, combase,
+// Windows.Storage and friends out of the process that runs on every
+// right-click.  (The linker ignores the same directive from a #pragma when the
+// import library has not been read yet, hence the project setting.)
 
 // Constants
 #include "version.h"
@@ -162,6 +168,298 @@ WCHAR g_customIniPath[MAX_PATH] = {0};
 // Runtime data file path (.dat)
 WCHAR g_datPath[MAX_PATH] = {0};
 
+// ---------------------------------------------------------------------------
+// Opt-in timing log for startup measurements
+//
+// F4MENU_TIMING=1 appends one block per run to
+// %USERPROFILE%\Sync\Temp\F4Menu-timing.log (override the target with
+// F4MENU_TIMING_FILE).  The block starts with the command line and then lists
+// each phase as "<elapsed> <delta> <label> ms", plus counters for the parts
+// that repeat (file probes, PATH searches, $(...) commands, icon work).  With
+// the switch off a run pays one GetEnvironmentVariableW call for the feature.
+// ---------------------------------------------------------------------------
+static BOOL g_timingOn = FALSE;
+static BOOL g_timingRequested = FALSE;
+static LARGE_INTEGER g_timingFreq;
+static LARGE_INTEGER g_timingStart;
+static double g_timingLastMs = 0.0;
+static HANDLE g_timingFile = INVALID_HANDLE_VALUE;
+static WCHAR g_timingLogPath[MAX_PATH];
+
+typedef struct {
+    int resolveCalls;        // ResolveProgramPaths runs
+    int statCalls;           // GetFileAttributesW probes behind PathExists
+    double statMs;
+    int searchCalls;         // SearchForCommand runs
+    double searchMs;
+    int substRuns;           // $(...) commands actually executed
+    int substHits;           // answers reused within one load
+    double substMs;
+    int iconLoads;           // LoadIconFromPath calls
+    double iconLoadMs;
+    int iconHits;            // served from F4Menu.icons.cache
+    int iconExtracts;        // ExtractIconExW calls
+    double iconExtractMs;
+    double iconDecodeMs;     // CreateDIBSection + CreateIconIndirect
+    int iconBitmaps;         // GetCachedIconBitmap calls
+    double iconBitmapMs;
+    int iconCacheEntries;
+    int iconStatFailed;      // icon sources GetFileAttributesExW rejected
+    int iconEncodeFailed;    // GetIconInfo/GetDIBits could not capture the icon
+    int iconPuts;            // entries added to the persistent cache
+    int menuCacheHits;       // rendered menu bitmaps served from disk
+    int menuCacheMisses;
+    int menuCacheEntries;
+    DWORD menuCacheBytes;
+    double menuBitmapDecodeMs;
+    int pathCacheHits;       // resolved command lines served from disk
+    int pathCacheMisses;
+    int pathCacheEntries;
+    int substPersistHits;    // $(...) answers served from disk
+    DWORD iconCacheBytes;
+} TimingCounters;
+
+static TimingCounters g_timing;
+
+static double TimingNowMs(void) {
+    LARGE_INTEGER now;
+
+    QueryPerformanceCounter(&now);
+    return (double)(now.QuadPart - g_timingStart.QuadPart) * 1000.0
+         / (double)g_timingFreq.QuadPart;
+}
+
+// TRUE when the current mark opened a measurement; the matching TimingSpan()
+// adds the elapsed time to a counter (and returns it).
+static double TimingBegin(void) {
+    return g_timingOn ? TimingNowMs() : 0.0;
+}
+
+static double TimingSpan(double t0, double* accMs) {
+    double ms;
+
+    if (!g_timingOn) return 0.0;
+    ms = TimingNowMs() - t0;
+    if (accMs) *accMs += ms;
+    return ms;
+}
+
+static void TimingWriteRaw(const char* text, int len) {
+    DWORD written = 0;
+
+    if (g_timingFile == INVALID_HANDLE_VALUE || len <= 0) return;
+    WriteFile(g_timingFile, text, (DWORD)len, &written, NULL);
+}
+
+static void TimingLine(const char* body) {
+    char line[600];
+    double now = TimingNowMs();
+    double delta = now - g_timingLastMs;
+
+    g_timingLastMs = now;
+    _snprintf_s(line, sizeof line, _TRUNCATE, "%8.3f %8.3f  %s\n", now, delta, body);
+    TimingWriteRaw(line, (int)strlen(line));
+}
+
+// One phase mark: TimingMark("icons: loaded=%d", n)
+static void TimingMark(const char* fmt, ...) {
+    char body[400];
+    va_list ap;
+
+    if (!g_timingOn) return;
+    va_start(ap, fmt);
+    _vsnprintf_s(body, sizeof body, _TRUNCATE, fmt, ap);
+    va_end(ap);
+    TimingLine(body);
+}
+
+// A mark whose interesting part is a wide string (path, command line)
+static void TimingMarkW(const char* label, const WCHAR* value) {
+    char body[400];
+    char utf8[4000];
+    WCHAR tail[1000];
+    int n;
+
+    if (!g_timingOn) return;
+    wcsncpy_s(tail, 1000, value ? value : L"", _TRUNCATE);
+    n = WideCharToMultiByte(CP_UTF8, 0, tail, -1, utf8, sizeof utf8, NULL, NULL);
+    if (n <= 0) utf8[0] = '\0';
+    _snprintf_s(body, sizeof body, _TRUNCATE, "%s: %s", label, utf8);
+    TimingLine(body);
+}
+
+// Called by LoadIconFromPath once per icon: keeps the totals and logs only the
+// slow ones, so a menu with fifty icons does not bury the interesting lines.
+static void TimingIconDone(const WCHAR* key, double t0) {
+    double ms;
+
+    if (!g_timingOn) return;
+    ms = TimingNowMs() - t0;
+    g_timing.iconLoads++;
+    g_timing.iconLoadMs += ms;
+    if (ms >= 8.0) {
+        TimingMark("icon: slow load ms=%.3f", ms);
+        TimingMarkW("icon: source", key);
+    }
+}
+
+// Open (and create when needed) one candidate path, appending to it.
+static BOOL TimingOpenAt(const WCHAR* path) {
+    g_timingFile = CreateFileW(path, FILE_APPEND_DATA,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                               OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    return g_timingFile != INVALID_HANDLE_VALUE;
+}
+
+void TimingInit(void) {
+    WCHAR envPath[MAX_PATH];
+    WCHAR path[MAX_PATH];
+    WCHAR dir[MAX_PATH] = {0};
+    char header[240];
+    SYSTEMTIME st;
+    DWORD len;
+    DWORD lastErr = 0;
+    double preWinMainMs = 0.0;
+
+    len = GetEnvironmentVariableW(L"F4MENU_TIMING", envPath, MAX_PATH);
+    if (len == 0 || envPath[0] == L'0') return;
+
+    g_timingRequested = TRUE;
+    g_timingOn = TRUE;
+    g_timingLogPath[0] = L'\0';
+    QueryPerformanceFrequency(&g_timingFreq);
+    QueryPerformanceCounter(&g_timingStart);
+
+    // Time the OS and the CRT needed before wWinMain: exe and DLL loading still
+    // happens before the first mark, and it is part of what the user waits for.
+    {
+        FILETIME created, exitTime, kernelTime, userTime, nowFt;
+        ULARGE_INTEGER c, t;
+
+        if (GetProcessTimes(GetCurrentProcess(), &created, &exitTime, &kernelTime, &userTime)) {
+            GetSystemTimeAsFileTime(&nowFt);
+            c.LowPart = created.dwLowDateTime;
+            c.HighPart = created.dwHighDateTime;
+            t.LowPart = nowFt.dwLowDateTime;
+            t.HighPart = nowFt.dwHighDateTime;
+            if (t.QuadPart > c.QuadPart) {
+                preWinMainMs = (double)(t.QuadPart - c.QuadPart) / 10000.0;
+            }
+        }
+    }
+
+    // The override comes first, then the folder the user collects the logs in,
+    // then %LOCALAPPDATA% (where the icon cache already lives) and finally the
+    // program directory, so a read-only or busy sync folder cannot silently
+    // swallow the measurements.
+    path[0] = L'\0';
+    if (GetEnvironmentVariableW(L"F4MENU_TIMING_FILE", path, MAX_PATH) > 0 &&
+        path[0] && TimingOpenAt(path)) {
+        goto opened;
+    }
+    lastErr = GetLastError();
+
+    if (GetEnvironmentVariableW(L"USERPROFILE", dir, MAX_PATH) > 0) {
+        wcscpy_s(path, MAX_PATH, dir);
+        if (wcslen(path) + wcslen(L"\\Sync\\Temp\\F4Menu-timing.log") < MAX_PATH) {
+            wcscat_s(path, MAX_PATH, L"\\Sync");
+            CreateDirectoryW(path, NULL);
+            wcscat_s(path, MAX_PATH, L"\\Temp");
+            CreateDirectoryW(path, NULL);
+            wcscat_s(path, MAX_PATH, L"\\F4Menu-timing.log");
+            if (TimingOpenAt(path)) goto opened;
+            lastErr = GetLastError();
+        }
+    }
+
+    if (GetEnvironmentVariableW(L"LOCALAPPDATA", dir, MAX_PATH) > 0) {
+        wcscpy_s(path, MAX_PATH, dir);
+        if (wcslen(path) + wcslen(L"\\F4Menu\\F4Menu-timing.log") < MAX_PATH) {
+            wcscat_s(path, MAX_PATH, L"\\F4Menu");
+            CreateDirectoryW(path, NULL);
+            wcscat_s(path, MAX_PATH, L"\\F4Menu-timing.log");
+            if (TimingOpenAt(path)) goto opened;
+            lastErr = GetLastError();
+        }
+    }
+
+    GetModuleFileNameW(NULL, path, MAX_PATH);
+    {
+        WCHAR* slash = wcsrchr(path, L'\\');
+        if (slash) *(slash + 1) = L'\0';
+        else path[0] = L'\0';
+    }
+    if (wcslen(path) + wcslen(L"F4Menu-timing.log") < MAX_PATH) {
+        wcscat_s(path, MAX_PATH, L"F4Menu-timing.log");
+        if (TimingOpenAt(path)) goto opened;
+        lastErr = GetLastError();
+    }
+    path[0] = L'\0';
+
+    // F4MENU_TIMING is a developer switch: a failure has to be visible instead
+    // of looking like "the run produced no log".
+    {
+        WCHAR msg[MAX_PATH * 3];
+
+        swprintf(msg, MAX_PATH * 3,
+            L"F4MENU_TIMING is set, but no timing log could be created.\n"
+            L"Last error: %lu\n\n"
+            L"Tried:\n"
+            L"  F4MENU_TIMING_FILE\n"
+            L"  %%USERPROFILE%%\\Sync\\Temp\\F4Menu-timing.log\n"
+            L"  %%LOCALAPPDATA%%\\F4Menu\\F4Menu-timing.log\n"
+            L"  F4Menu-timing.log next to F4Menu.exe",
+            (unsigned long)lastErr);
+        MessageBoxW(NULL, msg, L"F4Menu timing log", MB_OK | MB_ICONWARNING);
+    }
+    g_timingOn = FALSE;
+    return;
+
+opened:
+    wcscpy_s(g_timingLogPath, MAX_PATH, path);
+
+    GetLocalTime(&st);
+    _snprintf_s(header, sizeof header, _TRUNCATE,
+        "=== %04u-%02u-%02u %02u:%02u:%02u.%03u  pid=%lu  v%d.%d.%d  preWinMain=%.3fms ===\n",
+        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond,
+        st.wMilliseconds, GetCurrentProcessId(),
+        F4MENU_VER_MAJOR, F4MENU_VER_MINOR, F4MENU_VER_PATCH, preWinMainMs);
+    TimingWriteRaw(header, (int)strlen(header));
+
+    TimingMarkW("cmd", GetCommandLineW());
+    TimingMarkW("timing log", g_timingLogPath);
+}
+
+void TimingClose(void) {
+    char body[500];
+
+    if (!g_timingOn) return;
+
+    _snprintf_s(body, sizeof body, _TRUNCATE,
+        "summary resolve=%d stat=%d/%.3fms search=%d/%.3fms "
+        "subst=%d/%.3fms hits=%d icons=%d/%.3fms hits=%d extract=%d/%.3fms "
+        "decode=%.3fms bitmap=%d/%.3fms cache=%d/%luB puts=%d encfail=%d statfail=%d "
+        "menu=%d/%luB mhit=%d mmiss=%d mdecode=%.3fms path=%d phit=%d pmiss=%d subhit=%d",
+        g_timing.resolveCalls, g_timing.statCalls, g_timing.statMs,
+        g_timing.searchCalls, g_timing.searchMs,
+        g_timing.substRuns, g_timing.substMs, g_timing.substHits,
+        g_timing.iconLoads, g_timing.iconLoadMs, g_timing.iconHits,
+        g_timing.iconExtracts, g_timing.iconExtractMs, g_timing.iconDecodeMs,
+        g_timing.iconBitmaps, g_timing.iconBitmapMs,
+        g_timing.iconCacheEntries, (unsigned long)g_timing.iconCacheBytes,
+        g_timing.iconPuts, g_timing.iconEncodeFailed, g_timing.iconStatFailed,
+        g_timing.menuCacheEntries, (unsigned long)g_timing.menuCacheBytes,
+        g_timing.menuCacheHits, g_timing.menuCacheMisses, g_timing.menuBitmapDecodeMs,
+        g_timing.pathCacheEntries, g_timing.pathCacheHits, g_timing.pathCacheMisses,
+        g_timing.substPersistHits);
+    TimingLine(body);
+    TimingLine("=== end ===");
+    TimingWriteRaw("\n", 1);
+    CloseHandle(g_timingFile);
+    g_timingFile = INVALID_HANDLE_VALUE;
+    g_timingOn = FALSE;
+}
+
 // Function declarations
 void GetIniFilePath(WCHAR* path, DWORD size);
 void LoadSettings();
@@ -188,6 +486,12 @@ const WCHAR* ProgramPath(ProgramConfig* prog);
 const WCHAR* ProgramArgs(ProgramConfig* prog);
 const WCHAR* ProgramIcon(ProgramConfig* prog);
 static BOOL PathExists(const WCHAR* path);
+static BOOL SubstCacheGet(const WCHAR* command, WCHAR* out, DWORD outChars);
+static void SubstCachePut(const WCHAR* command, const WCHAR* output);
+static void SubstCacheSave(void);
+static BOOL PathCacheGet(const WCHAR* envPath, const WCHAR* envIcon, ProgramConfig* prog);
+static void PathCachePut(const WCHAR* envPath, const WCHAR* envIcon, const ProgramConfig* prog);
+static void PathCacheSave(void);
 BOOL GetExeProductName(const WCHAR* exePath, WCHAR* name, DWORD nameSize);
 void AddProgramFromFilePath(HWND hwnd, const WCHAR* exePath);
 
@@ -219,31 +523,85 @@ static WCHAR* LastPathSep(WCHAR* path) {
 // Returns FALSE when the directory cannot be used - callers then keep the old
 // behaviour (files next to the exe) instead of pointing at an unwritable path.
 static BOOL GetAppDataDir(WCHAR* path, DWORD size, const WCHAR* fileName) {
-    WCHAR base[MAX_PATH];
-    DWORD len;
-    DWORD attr;
-    size_t need;
+    static BOOL resolved = FALSE;
+    static BOOL usable = FALSE;
+    static WCHAR dir[MAX_PATH];
+    double t0;
 
-    if (FAILED(SHGetFolderPathW(NULL, CSIDL_LOCAL_APPDATA, NULL, SHGFP_TYPE_CURRENT, base))) {
-        len = ExpandEnvironmentStringsW(L"%LOCALAPPDATA%", base, MAX_PATH);
-        if (len == 0 || len > MAX_PATH) return FALSE;
+    // The shell-folder lookup and the directory check are done once per
+    // process: the launch path asks for two cache files and every extra
+    // CreateDirectory/GetFileAttributes pair cost ~0.6 ms on a writer
+    // filesystem.  %LOCALAPPDATA% is the same folder SHGetFolderPathW
+    // returns, and reading it costs microseconds; XP has no LOCALAPPDATA, so
+    // the API stays as the fallback.
+    if (!resolved) {
+        WCHAR base[MAX_PATH];
+        DWORD len;
+        DWORD attr;
+        size_t need;
+
+        resolved = TRUE;
+        t0 = TimingBegin();
+
+        base[0] = L'\0';
+        len = GetEnvironmentVariableW(L"LOCALAPPDATA", base, MAX_PATH);
+        if (len == 0 || len >= MAX_PATH) {
+            if (FAILED(SHGetFolderPathW(NULL, CSIDL_LOCAL_APPDATA, NULL, SHGFP_TYPE_CURRENT, base))) {
+                len = ExpandEnvironmentStringsW(L"%LOCALAPPDATA%", base, MAX_PATH);
+                if (len == 0 || len > MAX_PATH) base[0] = L'\0';
+            }
+        }
+        if (base[0]) {
+            need = wcslen(base) + wcslen(L"\\F4Menu") + 1;
+            if (need <= MAX_PATH) {
+                wcscpy_s(dir, MAX_PATH, base);
+                wcscat_s(dir, MAX_PATH, L"\\F4Menu");
+                if (CreateDirectoryW(dir, NULL) || GetLastError() == ERROR_ALREADY_EXISTS) {
+                    attr = GetFileAttributesW(dir);
+                    if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY)) {
+                        usable = TRUE;
+                    }
+                }
+            }
+        }
+        if (g_timingOn) {
+            TimingMark("appdata: resolved=%d ms=%.3f", (int)usable, TimingSpan(t0, NULL));
+            TimingMarkW("appdata: dir", usable ? dir : L"");
+        }
     }
-    if (base[0] == L'\0') return FALSE;
 
-    // Fail before writing rather than let wcscat_s abort the process
-    need = wcslen(base) + wcslen(L"\\F4Menu") + 1 + wcslen(fileName) + 1;
-    if (need > (size_t)size) return FALSE;
-
-    wcscpy_s(path, size, base);
-    wcscat_s(path, size, L"\\F4Menu");
-
-    if (!(CreateDirectoryW(path, NULL) || GetLastError() == ERROR_ALREADY_EXISTS)) return FALSE;
-    attr = GetFileAttributesW(path);
-    if (attr == INVALID_FILE_ATTRIBUTES || !(attr & FILE_ATTRIBUTE_DIRECTORY)) return FALSE;
-
-    wcscat_s(path, size, L"\\");
-    wcscat_s(path, size, fileName);
+    if (!usable) return FALSE;
+    if (wcslen(dir) + 1 + wcslen(fileName) + 1 > (size_t)size) return FALSE;
+    swprintf(path, size, L"%ls\\%ls", dir, fileName);
     return TRUE;
+}
+
+// Build the path of one side cache file.  Next to a custom INI (so a portable
+// install keeps everything together), otherwise in %LOCALAPPDATA%\F4Menu.
+static void GetCacheFilePath(WCHAR* path, DWORD size,
+                             const WCHAR* fileName, const WCHAR* suffix) {
+    WCHAR* dot;
+    WCHAR* lastSlash;
+
+    if (g_customIniPath[0]) {
+        wcscpy_s(path, size, g_customIniPath);
+        lastSlash = LastPathSep(path);
+        dot = wcsrchr(path, L'.');
+        // Only a dot in the file name itself is the extension
+        if (dot && (!lastSlash || dot > lastSlash)) {
+            wcscpy_s(dot, size - (size_t)(dot - path), suffix);
+        } else {
+            wcscat_s(path, size, suffix);
+        }
+        return;
+    }
+
+    if (GetAppDataDir(path, size, fileName)) return;
+
+    GetModuleFileNameW(NULL, path, size);
+    lastSlash = wcsrchr(path, L'\\');
+    if (lastSlash) *(lastSlash + 1) = L'\0';
+    wcscat_s(path, size, fileName);
 }
 
 // Get .dat file path.  Next to a custom INI; otherwise in %LOCALAPPDATA%\F4Menu
@@ -271,30 +629,22 @@ void GetDatFilePath(WCHAR* path, DWORD size) {
     wcscat_s(path, size, L"F4Menu.dat");
 }
 
-// Icon cache file path.  Next to a custom INI; otherwise in %LOCALAPPDATA%\F4Menu
-// so the cache also works when the program directory is read-only.
+// Paths of the side caches.  All work the same way: next to a custom INI
+// (F4Menu.ini -> F4Menu.<suffix>), otherwise %LOCALAPPDATA%\F4Menu.
 static void GetIconCachePath(WCHAR* path, DWORD size) {
-    WCHAR* dot;
-    WCHAR* lastSlash;
+    GetCacheFilePath(path, size, L"F4Menu.icons.cache", L".icons.cache");
+}
 
-    if (wcslen(g_customIniPath) > 0) {
-        wcscpy_s(path, size, g_customIniPath);
-        lastSlash = LastPathSep(path);
-        dot = wcsrchr(path, L'.');
-        // Only a dot in the file name itself is the extension
-        if (dot && (!lastSlash || dot > lastSlash)) wcscpy_s(dot, size - (dot - path), L".icons.cache");
-        else wcscat_s(path, size, L".icons.cache");
-        return;
-    }
+static void GetMenuCachePath(WCHAR* path, DWORD size) {
+    GetCacheFilePath(path, size, L"F4Menu.menu.cache", L".menu.cache");
+}
 
-    if (GetAppDataDir(path, size, L"F4Menu.icons.cache")) return;
+static void GetPathCachePath(WCHAR* path, DWORD size) {
+    GetCacheFilePath(path, size, L"F4Menu.paths.cache", L".paths.cache");
+}
 
-    GetModuleFileNameW(NULL, path, size);
-    lastSlash = wcsrchr(path, L'\\');
-    if (lastSlash) {
-        *(lastSlash + 1) = L'\0';
-    }
-    wcscat_s(path, size, L"F4Menu.icons.cache");
+static void GetSubstCachePath(WCHAR* path, DWORD size) {
+    GetCacheFilePath(path, size, L"F4Menu.subst.cache", L".subst.cache");
 }
 
 // Expand environment variables
@@ -521,8 +871,23 @@ static BOOL RunCommandCaptureOutput(const WCHAR* command, WCHAR* out, DWORD outC
 // Run one $(...) command, or hand back the answer it just produced for the
 // same command text.
 static void CaptureSubstitution(const WCHAR* command, WCHAR* out, DWORD outChars) {
+    double t0 = TimingBegin();
+
     if (g_lastSubValid && wcscmp(command, g_lastSubCommand) == 0) {
         wcsncpy_s(out, outChars, g_lastSubOutput, _TRUNCATE);
+        if (g_timingOn) g_timing.substHits++;
+        return;
+    }
+
+    // A persisted answer from a previous run avoids starting cmd.exe at all.
+    if (SubstCacheGet(command, out, outChars)) {
+        wcscpy_s(g_lastSubCommand, MAX_PATH_LEN, command);
+        wcsncpy_s(g_lastSubOutput, MAX_PATH_LEN * 2, out, _TRUNCATE);
+        g_lastSubValid = TRUE;
+        if (g_timingOn) {
+            TimingMarkW("subst: cache hit", command);
+            TimingSpan(t0, NULL);
+        }
         return;
     }
 
@@ -530,6 +895,17 @@ static void CaptureSubstitution(const WCHAR* command, WCHAR* out, DWORD outChars
     wcscpy_s(g_lastSubCommand, MAX_PATH_LEN, command);
     wcsncpy_s(g_lastSubOutput, MAX_PATH_LEN * 2, out, _TRUNCATE);
     g_lastSubValid = TRUE;
+    SubstCachePut(command, out);
+
+    if (g_timingOn) {
+        double ms = TimingSpan(t0, &g_timing.substMs);
+
+        g_timing.substRuns++;
+        if (ms >= 10.0) {
+            TimingMark("subst: command returned after %.3f ms", ms);
+            TimingMarkW("subst: command", command);
+        }
+    }
 }
 
 // Expand %ENV% variables and $(...) expressions.  An expression without a
@@ -863,6 +1239,7 @@ static BOOL SearchForCommand(const WCHAR* name, WCHAR* out, DWORD outSize) {
     int extCount = 0;
     DWORD startTick;
     BOOL found = FALSE;
+    double t0;
 
     if (!name || !*name || HasPathSeparator(name)) return FALSE;
 
@@ -870,6 +1247,7 @@ static BOOL SearchForCommand(const WCHAR* name, WCHAR* out, DWORD outSize) {
                              (size_t)SEARCH_MAX_DIRS * MAX_PATH_LEN * sizeof(WCHAR));
     if (!dirs) return FALSE;
 
+    t0 = TimingBegin();
     BuildSearchExtensions(exts, &extCount);
     BuildSearchDirs(dirs, &dirCount);
     startTick = GetTickCount();
@@ -889,6 +1267,17 @@ static BOOL SearchForCommand(const WCHAR* name, WCHAR* out, DWORD outSize) {
     }
 
     HeapFree(GetProcessHeap(), 0, dirs);
+
+    if (g_timingOn) {
+        double ms = TimingSpan(t0, &g_timing.searchMs);
+
+        g_timing.searchCalls++;
+        if (ms >= 20.0) {
+            TimingMark("search: %d dirs, %d exts, found=%d, %.3f ms",
+                       dirCount, extCount, (int)found, ms);
+            TimingMarkW("search: name", name);
+        }
+    }
     return found;
 }
 
@@ -896,10 +1285,21 @@ static BOOL SearchForCommand(const WCHAR* name, WCHAR* out, DWORD outSize) {
 // (a bare name that the search could not resolve is reported as missing).
 static BOOL PathExists(const WCHAR* path) {
     DWORD attr;
+    BOOL exists;
+    double t0 = TimingBegin();
 
-    if (!path || !*path) return FALSE;
-    attr = GetFileAttributesW(path);
-    return attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY);
+    if (!path || !*path) {
+        exists = FALSE;
+    } else {
+        attr = GetFileAttributesW(path);
+        exists = attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY);
+    }
+
+    if (g_timingOn) {
+        g_timing.statCalls++;
+        TimingSpan(t0, &g_timing.statMs);
+    }
+    return exists;
 }
 
 // Resolve one field only when it can actually change: a value without "$"
@@ -1069,6 +1469,27 @@ void ResolveProgramPaths(ProgramConfig* prog) {
     WCHAR expanded[MAX_COMMAND_LEN];
     WCHAR program[MAX_PATH_LEN];
     WCHAR args[MAX_PARAM_LEN];
+    WCHAR envPath[MAX_COMMAND_LEN];
+    WCHAR envIcon[MAX_PATH_LEN];
+    double t0 = TimingBegin();
+
+    // The cache key is the %ENV%-expanded text with $(...) left intact: a
+    // changed environment variable invalidates the entry, while a changed
+    // command output is covered by the $(...) cache's own TTL.
+    if (!ExpandEnvironmentStringsW(prog->path, envPath, MAX_COMMAND_LEN)) {
+        wcscpy_s(envPath, MAX_COMMAND_LEN, prog->path);
+    }
+    if (!ExpandEnvironmentStringsW(prog->icon, envIcon, MAX_PATH_LEN)) {
+        wcscpy_s(envIcon, MAX_PATH_LEN, prog->icon);
+    }
+
+    if (PathCacheGet(envPath, envIcon, prog)) {
+        if (g_timingOn) {
+            g_timing.resolveCalls++;
+            TimingSpan(t0, NULL);
+        }
+        return;
+    }
 
     ResolveFieldIfNeeded(prog->path, expanded, MAX_COMMAND_LEN);
     ResolveFieldIfNeeded(prog->icon, prog->resolvedIcon, MAX_PATH_LEN);
@@ -1092,6 +1513,12 @@ void ResolveProgramPaths(ProgramConfig* prog) {
     }
 
     prog->resolved = TRUE;
+    PathCachePut(envPath, envIcon, prog);
+
+    if (g_timingOn) {
+        g_timing.resolveCalls++;
+        TimingSpan(t0, NULL);
+    }
 }
 
 // Resolved values for launching / icon extraction.  LoadPrograms() and the edit
@@ -1376,10 +1803,21 @@ static void IniParseText(IniFile* ini, WCHAR* text) {
 }
 
 static BOOL IniLoad(IniFile* ini, const WCHAR* path) {
-    WCHAR* text = ReadTextFileW(path);
-    if (!text) return FALSE;
+    WCHAR* text;
+    double t0 = TimingBegin();
+    int chars = 0;
 
+    text = ReadTextFileW(path);
+    if (!text) {
+        if (g_timingOn) TimingMarkW("ini: read failed", path);
+        return FALSE;
+    }
+    chars = (int)wcslen(text);
+    if (g_timingOn) TimingMark("ini: read chars=%d ms=%.3f", chars, TimingSpan(t0, NULL));
+
+    t0 = TimingBegin();
     IniParseText(ini, text);
+    if (g_timingOn) TimingMark("ini: parse entries=%d ms=%.3f", ini->count, TimingSpan(t0, NULL));
     return TRUE;
 }
 
@@ -1440,45 +1878,57 @@ BOOL GetExeProductName(const WCHAR* exePath, WCHAR* name, DWORD nameSize) {
 
 // Load settings from .dat file
 void LoadSettings() {
+    IniFile ini = {0};
+    const WCHAR* v;
+    DWORD winPos = 15598003;
+    DWORD winSize = 25428634;
+    WCHAR columnStr[512];
+    int widths[16] = {0};
+    int n = 0;
+    WCHAR* context = NULL;
+    WCHAR* token;
+    static const int legacyIndex[]
+        = {0, 1, 2, 4, 5, 6, 7};     // icon, name, command, start, mode, window, types
+    int defaults[LISTVIEW_COLUMNS] = {24, 150, 320, 150, 60, 60, 150};
+    double t0 = TimingBegin();
+
     GetDatFilePath(g_datPath, MAX_PATH);
-    
-    DWORD winPos = GetPrivateProfileIntW(L"Settings", L"WinPos", 15598003, g_datPath);
-    DWORD winSize = GetPrivateProfileIntW(L"Settings", L"WinSize", 25428634, g_datPath);
-    
+    wcscpy_s(columnStr, 512, L"24,150,320,150,60,60,150,");
+
+    // One read of the .dat instead of three profile API calls, each of which
+    // opened and parsed the whole file again (together they cost ~9 ms).
+    if (IniLoad(&ini, g_datPath)) {
+        v = IniGet(&ini, L"Settings", L"WinPos");
+        if (v && *v) winPos = (DWORD)wcstoul(v, NULL, 0);
+        v = IniGet(&ini, L"Settings", L"WinSize");
+        if (v && *v) winSize = (DWORD)wcstoul(v, NULL, 0);
+        v = IniGet(&ini, L"Settings", L"Column");
+        if (v) wcsncpy_s(columnStr, 512, v, _TRUNCATE);
+        IniFree(&ini);
+    }
+
     g_settings.winPosX = LOWORD(winPos);
     g_settings.winPosY = HIWORD(winPos);
     g_settings.winWidth = LOWORD(winSize);
     g_settings.winHeight = HIWORD(winSize);
-    
+
     // Default window size if invalid.
     // Note: CreateWindowExW receives the outer window size, and WM_CLOSE saves
     // the size from GetWindowRect, so the thresholds below compare like with
     // like (outer size, not client area).
     if (g_settings.winWidth < DPI_SCALE(400)) g_settings.winWidth = DPI_SCALE(800);
     if (g_settings.winHeight < DPI_SCALE(300)) g_settings.winHeight = DPI_SCALE(600);
-    
+
     // Load column widths.  Configurations written by older versions still hold
     // a "Param" column (and, before that, a "Main" one), so only the widths of
     // the columns that are still shown are taken, from both sides of the list
     // that is gone: the old order was icon, name, path, param, start, mode,
     // window, types.
-    WCHAR columnStr[512] = {0};
-    GetPrivateProfileStringW(L"Settings", L"Column", L"24,150,320,150,60,60,150,",
-                             columnStr, 512, g_datPath);
-
-    int widths[16] = {0};
-    int n = 0;
-    WCHAR* context = NULL;
-    WCHAR* token = wcstok(columnStr, L",", &context);
+    token = wcstok(columnStr, L",", &context);
     while (token && n < 16) {
         widths[n++] = _wtoi(token);
         token = wcstok(NULL, L",", &context);
     }
-
-    // Old index of each column still shown; the Param column in between is
-    // dropped, and a "Main" column (index 7) had already been dropped before
-    static const int legacyIndex[]
-        = {0, 1, 2, 4, 5, 6, 7};     // icon, name, command, start, mode, window, types
 
     for (int i = 0; i < LISTVIEW_COLUMNS; i++) {
         int src = legacyIndex[i] + (n > 8 && legacyIndex[i] >= 7 ? 1 : 0);
@@ -1487,12 +1937,13 @@ void LoadSettings() {
 
     // Default column widths; the command column takes the room the removed
     // parameter column used to have
-    int defaults[LISTVIEW_COLUMNS] = {24, 150, 320, 150, 60, 60, 150};
     for (int i = 0; i < LISTVIEW_COLUMNS; i++) {
         if (g_settings.columnWidths[i] <= 0) {
             g_settings.columnWidths[i] = defaults[i];
         }
     }
+
+    if (g_timingOn) TimingMark("settings: loaded ms=%.3f", TimingSpan(t0, NULL));
 }
 
 // Save settings to .dat file
@@ -1746,14 +2197,19 @@ static void LoadProgramFromSection(ProgramConfig* prog, IniFile* ini, const WCHA
     if (icon)  CopyField(prog->icon, MAX_PATH_LEN, icon);
     if (type)  CopyField(prog->type, MAX_TYPE_LEN, type);
 
-    // Parsing is where $(...) is resolved: the command output is cached in
-    // resolved* fields, while prog->path / prog->icon keep the raw
-    // text for the file, the main list and the edit dialog.  A value without
-    // "$(" or "%" is copied verbatim, so plain paths cost nothing.
-    ResolveProgramPaths(prog);
+    // Resolution is deferred to the first use of the program (ProgramPath /
+    // ProgramArgs / ProgramIcon): the launch menu only builds items for the
+    // programs whose Type matches the clicked file, so resolving every section
+    // here meant one GetFileAttributesW probe - and one $(...) command run -
+    // per configured program on every right-click.  The raw values stay in
+    // prog->path / prog->icon for the file, the main list and the edit dialog;
+    // resolved* are filled in by ResolveProgramPaths() when first read.
+    prog->resolved = FALSE;
 
-    // An empty section name gets a fallback name from the resolved path
+    // An empty section name still needs the resolved program for a readable
+    // fallback name
     if (prog->name[0] == L'\0') {
+        ResolveProgramPaths(prog);
         ProgramNameFromPath(prog->resolvedProgram, prog->name, MAX_NAME_LEN);
     }
 
@@ -1767,9 +2223,13 @@ static void LoadProgramFromSection(ProgramConfig* prog, IniFile* ini, const WCHA
 
 // Load programs from the config file (single-read in-memory parser)
 void LoadPrograms() {
+    double t0 = TimingBegin();
+
     GetIniFilePath(g_iniPath, MAX_PATH);
     g_programCount = 0;
     ResetSubstitutionCache();
+
+    if (g_timingOn) TimingMarkW("LoadPrograms: ini", g_iniPath);
 
     IniFile ini = {0};
     if (!IniLoad(&ini, g_iniPath)) return;
@@ -1815,6 +2275,11 @@ void LoadPrograms() {
     }
 
     IniFree(&ini);
+
+    if (g_timingOn) {
+        TimingMark("LoadPrograms: done programs=%d sections=%d ms=%.3f",
+                   g_programCount, seenCount, TimingSpan(t0, NULL));
+    }
 }
 
 // The sections the program owns: the programs themselves plus the [General]
@@ -1991,12 +2456,17 @@ static BOOL g_iconPersistDirty = FALSE;
 
 static LONG AbsLong(LONG v) { return v < 0 ? -v : v; }
 
-// Size of a BITMAPINFO header including the palette that follows it
+// Size of a BITMAPINFO header including what follows it: the three colour
+// masks of BI_BITFIELDS (which is what GetDIBits reports for the 32-bpp
+// bitmaps of icons on current Windows) or the palette of a low-colour DIB.
 static DWORD DibInfoBytes(const BITMAPINFOHEADER* h) {
     DWORD header = h->biSize;
     DWORD colors = 0;
 
     if (header < sizeof(BITMAPINFOHEADER)) header = sizeof(BITMAPINFOHEADER);
+    if (h->biCompression == BI_BITFIELDS && header <= sizeof(BITMAPINFOHEADER)) {
+        return header + 3 * sizeof(RGBQUAD);
+    }
     if (h->biBitCount > 0 && h->biBitCount <= 8) {
         colors = h->biClrUsed ? h->biClrUsed : (1u << h->biBitCount);
         if (colors > 256) colors = 256;
@@ -2047,7 +2517,7 @@ static BOOL DibFlipRows(void* bits, const BITMAPINFOHEADER* h) {
 // rows.  The caller frees both results with HeapFree.
 static BOOL CaptureDib(HDC hdc, HBITMAP hbm, LONG expectedHeight,
                        BITMAPINFO** outInfo, DWORD* outInfoSize,
-                       void** outBits, DWORD* outBitsSize) {
+                       void** outBits, DWORD* outBitsSize, int* stage) {
     BITMAPINFO* info;
     BITMAPINFOHEADER* hdr;
     void* bits = NULL;
@@ -2059,38 +2529,46 @@ static BOOL CaptureDib(HDC hdc, HBITMAP hbm, LONG expectedHeight,
     *outInfoSize = 0;
     *outBits = NULL;
     *outBitsSize = 0;
+    *stage = 0;
 
     info = (BITMAPINFO*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
                                   sizeof(BITMAPINFOHEADER) + 256 * sizeof(RGBQUAD));
-    if (!info) return FALSE;
+    if (!info) { *stage = 110; return FALSE; }
     info->bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
 
     // Query call: fills the header (and, for <= 8 bpp, the palette) in place
     GetDIBits(hdc, hbm, 0, 0, NULL, info, DIB_RGB_COLORS);
     hdr = &info->bmiHeader;
-    if (hdr->biWidth <= 0 || hdr->biBitCount == 0 || hdr->biBitCount > 32) goto fail;
-    if (hdr->biCompression != BI_RGB) goto fail;
-    if (AbsLong(hdr->biHeight) != expectedHeight) goto fail;
+    if (hdr->biWidth <= 0 || hdr->biBitCount == 0 || hdr->biBitCount > 32) { *stage = 111; goto fail; }
+    // BI_BITFIELDS is normal for 32-bpp icons: the three masks follow the
+    // header and are kept in the cache entry, so CreateDIBSection can rebuild
+    // the exact format.
+    if (hdr->biCompression != BI_RGB && hdr->biCompression != BI_BITFIELDS) {
+        *stage = 112; goto fail;
+    }
+    if (AbsLong(hdr->biHeight) != expectedHeight) { *stage = 113; goto fail; }
 
     lines = (UINT)AbsLong(hdr->biHeight);
     bitsSize = DibBitsBytes(hdr);
-    if (lines == 0 || bitsSize == 0) goto fail;
+    if (lines == 0 || bitsSize == 0) { *stage = 114; goto fail; }
 
     // 64 spare bytes: GetDIBits must never be able to run past the buffer.
     // Zeroed as well, so a partial copy could not leave stale rows behind.
     bits = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (size_t)bitsSize + 64);
-    if (!bits) goto fail;
-    if (GetDIBits(hdc, hbm, 0, lines, bits, info, DIB_RGB_COLORS) != (int)lines) goto fail;
+    if (!bits) { *stage = 115; goto fail; }
+    if (GetDIBits(hdc, hbm, 0, lines, bits, info, DIB_RGB_COLORS) != (int)lines) { *stage = 116; goto fail; }
 
     hdr = &info->bmiHeader;
     if (hdr->biHeight < 0) {
-        if (!DibFlipRows(bits, hdr)) goto fail;
+        if (!DibFlipRows(bits, hdr)) { *stage = 117; goto fail; }
         hdr->biHeight = -hdr->biHeight;
     }
 
+    // CreateDIBSection wants the image size filled in for the stored header
+    hdr->biSizeImage = bitsSize;
     infoSize = DibInfoBytes(hdr);
     if (infoSize < sizeof(BITMAPINFOHEADER) ||
-        infoSize > sizeof(BITMAPINFOHEADER) + 256 * sizeof(RGBQUAD)) goto fail;
+        infoSize > sizeof(BITMAPINFOHEADER) + 256 * sizeof(RGBQUAD)) { *stage = 118; goto fail; }
 
     *outInfo = info;
     *outInfoSize = infoSize;
@@ -2099,6 +2577,13 @@ static BOOL CaptureDib(HDC hdc, HBITMAP hbm, LONG expectedHeight,
     return TRUE;
 
 fail:
+    if (g_timingOn) {
+        TimingMark("icon: capture fail stage=%d w=%ld h=%ld bpp=%u comp=%lu expected=%ld",
+                   *stage, (long)info->bmiHeader.biWidth, (long)info->bmiHeader.biHeight,
+                   (unsigned)info->bmiHeader.biBitCount,
+                   (unsigned long)info->bmiHeader.biCompression,
+                   (long)expectedHeight);
+    }
     if (bits) HeapFree(GetProcessHeap(), 0, bits);
     HeapFree(GetProcessHeap(), 0, info);
     return FALSE;
@@ -2108,7 +2593,7 @@ fail:
 // icon"; the icon is simply decoded again next time.
 static BOOL IconPersistEncode(HICON hIcon, const WCHAR* key,
                               ULONGLONG srcSize, ULONGLONG srcTime,
-                              IconPersistEntry* out) {
+                              IconPersistEntry* out, int* stage) {
     ICONINFO ii;
     BITMAP bmColor;
     BITMAP bmMask;
@@ -2122,29 +2607,36 @@ static BOOL IconPersistEncode(HICON hIcon, const WCHAR* key,
     HDC hdc = NULL;
     BOOL ok = FALSE;
 
+    *stage = 1;
     ZeroMemory(&ii, sizeof ii);
-    if (!GetIconInfo(hIcon, &ii)) return FALSE;
-    if (!ii.hbmColor || !ii.hbmMask) goto done;   // monochrome icon: skip
+    if (!GetIconInfo(hIcon, &ii)) { *stage = 1; return FALSE; }
+    if (!ii.hbmColor || !ii.hbmMask) { *stage = 2; goto done; }   // monochrome icon: skip
 
     ZeroMemory(&bmColor, sizeof bmColor);
     ZeroMemory(&bmMask, sizeof bmMask);
-    if (!GetObjectW(ii.hbmColor, sizeof bmColor, &bmColor)) goto done;
-    if (!GetObjectW(ii.hbmMask, sizeof bmMask, &bmMask)) goto done;
-    if (bmColor.bmWidth <= 0 || bmMask.bmWidth <= 0) goto done;
-    if (bmColor.bmWidth != bmMask.bmWidth || AbsLong(bmColor.bmHeight) != AbsLong(bmMask.bmHeight)) goto done;
+    if (!GetObjectW(ii.hbmColor, sizeof bmColor, &bmColor)) { *stage = 3; goto done; }
+    if (!GetObjectW(ii.hbmMask, sizeof bmMask, &bmMask)) { *stage = 4; goto done; }
+    if (bmColor.bmWidth <= 0 || bmMask.bmWidth <= 0) { *stage = 5; goto done; }
+    if (bmColor.bmWidth != bmMask.bmWidth || AbsLong(bmColor.bmHeight) != AbsLong(bmMask.bmHeight)) { *stage = 6; goto done; }
 
     hdc = GetDC(NULL);
-    if (!hdc) goto done;
+    if (!hdc) { *stage = 7; goto done; }
 
     if (!CaptureDib(hdc, ii.hbmColor, AbsLong(bmColor.bmHeight),
-                    &colorInfo, &colorInfoSize, &colorBits, &colorBitsSize)) goto done;
+                    &colorInfo, &colorInfoSize, &colorBits, &colorBitsSize, stage)) {
+        *stage += 100;
+        goto done;
+    }
     if (!CaptureDib(hdc, ii.hbmMask, AbsLong(bmMask.bmHeight),
-                    &maskInfo, &maskInfoSize, &maskBits, &maskBitsSize)) goto done;
+                    &maskInfo, &maskInfoSize, &maskBits, &maskBitsSize, stage)) {
+        *stage += 200;
+        goto done;
+    }
 
     blobSize = colorInfoSize + colorBitsSize + maskInfoSize + maskBitsSize;
-    if (blobSize < colorInfoSize || blobSize > ICON_PERSIST_MAX_BLOB) goto done;
+    if (blobSize < colorInfoSize || blobSize > ICON_PERSIST_MAX_BLOB) { *stage = 9; goto done; }
     blob = (BYTE*)HeapAlloc(GetProcessHeap(), 0, blobSize);
-    if (!blob) goto done;
+    if (!blob) { *stage = 10; goto done; }
 
     CopyMemory(blob, colorInfo, colorInfoSize);
     CopyMemory(blob + colorInfoSize, colorBits, colorBitsSize);
@@ -2253,31 +2745,47 @@ static void IconPersistLoad(void) {
     IconCacheReader r;
     BYTE magic[8];
     DWORD version = 0, count = 0, i;
+    double t0 = TimingBegin();
 
     if (g_iconPersistLoaded) return;
     g_iconPersistLoaded = TRUE;
 
     GetIconCachePath(path, MAX_PATH);
+    if (g_timingOn) {
+        TimingMark("icons: cache path resolved ms=%.3f", TimingNowMs() - t0);
+        TimingMarkW("icons: cache path", path);
+    }
     hFile = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
                         FILE_ATTRIBUTE_NORMAL, NULL);
-    if (hFile == INVALID_HANDLE_VALUE) return;
+    if (hFile == INVALID_HANDLE_VALUE) {
+        if (g_timingOn) TimingMark("icons: no cache file (open failed)");
+        return;
+    }
+    if (g_timingOn) TimingMark("icons: cache file opened");
 
     if (!GetFileSizeEx(hFile, &fileSize) || fileSize.QuadPart < 16 ||
         fileSize.QuadPart > ICON_PERSIST_MAX_FILE) {
         CloseHandle(hFile);
+        if (g_timingOn) TimingMark("icons: cache ignored (size)");
         return;
     }
     size = (DWORD)fileSize.QuadPart;
+    if (g_timingOn) {
+        g_timing.iconCacheBytes = size;
+        TimingMark("icons: cache size=%lu", (unsigned long)size);
+    }
     buf = (BYTE*)HeapAlloc(GetProcessHeap(), 0, size);
     if (!buf) { CloseHandle(hFile); return; }
 
     if (!ReadFile(hFile, buf, size, &read, NULL) || read != size) {
         HeapFree(GetProcessHeap(), 0, buf);
         CloseHandle(hFile);
+        if (g_timingOn) TimingMark("icons: cache read failed");
         return;
     }
     CloseHandle(hFile);
 
+    if (g_timingOn) TimingMark("icons: cache bytes read");
     r.p = buf;
     r.end = buf + size;
     r.failed = FALSE;
@@ -2317,12 +2825,19 @@ static void IconPersistLoad(void) {
         g_iconPersist[g_iconPersistCount++] = e;
     }
 
+    if (g_timingOn) {
+        g_timing.iconCacheEntries = g_iconPersistCount;
+        TimingMark("icons: cache loaded entries=%d bytes=%lu ms=%.3f",
+                   g_iconPersistCount, (unsigned long)size, TimingNowMs() - t0);
+    }
+
     HeapFree(GetProcessHeap(), 0, buf);
     return;
 
 bad:
     IconPersistRelease();
     HeapFree(GetProcessHeap(), 0, buf);
+    if (g_timingOn) TimingMark("icons: cache discarded (damaged)");
 }
 
 // Returns a fresh HICON for a cache hit, or NULL when the entry is missing,
@@ -2334,6 +2849,13 @@ static HICON IconPersistGet(const WCHAR* key, ULONGLONG srcSize, ULONGLONG srcTi
     for (i = 0; i < g_iconPersistCount; i++) {
         if (g_iconPersist[i].srcSize != srcSize || g_iconPersist[i].srcTime != srcTime) continue;
         if (_wcsicmp(g_iconPersist[i].key, key) != 0) continue;
+        if (g_timingOn) {
+            double t0 = TimingNowMs();
+            HICON hIcon = IconPersistDecode(&g_iconPersist[i]);
+
+            g_timing.iconDecodeMs += TimingNowMs() - t0;
+            return hIcon;
+        }
         return IconPersistDecode(&g_iconPersist[i]);
     }
     return NULL;
@@ -2342,16 +2864,25 @@ static HICON IconPersistGet(const WCHAR* key, ULONGLONG srcSize, ULONGLONG srcTi
 static void IconPersistPut(const WCHAR* key, ULONGLONG srcSize, ULONGLONG srcTime, HICON hIcon) {
     IconPersistEntry entry;
     int i;
+    int stage = 0;
 
     IconPersistLoad();
     ZeroMemory(&entry, sizeof entry);
-    if (!IconPersistEncode(hIcon, key, srcSize, srcTime, &entry)) return;
+    if (!IconPersistEncode(hIcon, key, srcSize, srcTime, &entry, &stage)) {
+        if (g_timingOn) {
+            g_timing.iconEncodeFailed++;
+            TimingMark("icon: cache encode failed stage=%d", stage);
+            TimingMarkW("icon: cache encode key", key);
+        }
+        return;
+    }
 
     for (i = 0; i < g_iconPersistCount; i++) {
         if (_wcsicmp(g_iconPersist[i].key, key) != 0) continue;
         HeapFree(GetProcessHeap(), 0, g_iconPersist[i].blob);
         g_iconPersist[i] = entry;
         g_iconPersistDirty = TRUE;
+        if (g_timingOn) g_timing.iconPuts++;
         return;
     }
 
@@ -2361,6 +2892,7 @@ static void IconPersistPut(const WCHAR* key, ULONGLONG srcSize, ULONGLONG srcTim
     }
     g_iconPersist[g_iconPersistCount++] = entry;
     g_iconPersistDirty = TRUE;
+    if (g_timingOn) g_timing.iconPuts++;
 }
 
 // Bounds checked writer
@@ -2393,6 +2925,7 @@ static void IconPersistSave(void) {
     HANDLE hFile;
     DWORD written = 0;
     BOOL ok = FALSE;
+    double t0 = TimingBegin();
 
     if (!g_iconPersistDirty || g_iconPersistCount == 0) return;
     g_iconPersistDirty = FALSE;
@@ -2457,6 +2990,969 @@ static void IconPersistSave(void) {
     }
 
     HeapFree(GetProcessHeap(), 0, buf);
+
+    if (g_timingOn) {
+        TimingMark("icons: cache saved entries=%d bytes=%lu ms=%.3f",
+                   g_iconPersistCount, (unsigned long)total, TimingSpan(t0, NULL));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Menu bitmap cache (F4Menu.menu.cache)
+//
+// The popup needs an HBITMAP, not an HICON.  Without this cache every launch
+// builds a HICON (either decoding a persistent icon cache entry or calling
+// ExtractIconExW), draws it into a compatible bitmap and then throws the icon
+// away.  The rendered bitmap only depends on the icon source and the menu
+// size, so the exact bitmap is stored as a DIB and handed back with
+// CreateDIBitmap() - the launch path then reads one small file and creates the
+// bitmap directly, skipping the icon decode and the drawing.
+// ---------------------------------------------------------------------------
+
+#define MENU_CACHE_MAX_ENTRIES 256
+#define MENU_CACHE_MAX_BLOB    (1u << 20)
+#define MENU_CACHE_MAX_FILE    (8u << 20)
+#define MENU_CACHE_MAGIC       "F4MNCAC1"
+#define MENU_CACHE_VERSION     1u
+
+typedef struct {
+    WCHAR key[MAX_PATH_LEN];   /* canonical "<source>,<index>", shared with the icon cache */
+    ULONGLONG srcSize;
+    ULONGLONG srcTime;
+    DWORD width;
+    DWORD height;
+    DWORD infoSize;
+    DWORD bitsSize;
+    BYTE* blob;                /* BITMAPINFO (+ palette/masks) | bits */
+} MenuCacheEntry;
+
+static MenuCacheEntry g_menuCache[MENU_CACHE_MAX_ENTRIES];
+static int g_menuCacheCount = 0;
+static BOOL g_menuCacheLoaded = FALSE;
+static BOOL g_menuCacheDirty = FALSE;
+
+static void MenuCacheRelease(void) {
+    int i;
+
+    for (i = 0; i < g_menuCacheCount; i++) {
+        if (g_menuCache[i].blob) HeapFree(GetProcessHeap(), 0, g_menuCache[i].blob);
+        g_menuCache[i].blob = NULL;
+    }
+    g_menuCacheCount = 0;
+}
+
+// A missing, truncated or damaged cache file is not an error: the bitmaps are
+// rendered again and the file is rewritten at exit.
+static void MenuCacheLoad(void) {
+    WCHAR path[MAX_PATH];
+    HANDLE hFile;
+    LARGE_INTEGER fileSize;
+    BYTE* buf = NULL;
+    DWORD size = 0, read = 0;
+    IconCacheReader r;
+    BYTE magic[8];
+    DWORD version = 0, count = 0, i;
+    double t0 = TimingBegin();
+
+    if (g_menuCacheLoaded) return;
+    g_menuCacheLoaded = TRUE;
+
+    GetMenuCachePath(path, MAX_PATH);
+    hFile = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+                        FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hFile == INVALID_HANDLE_VALUE) return;
+
+    if (!GetFileSizeEx(hFile, &fileSize) || fileSize.QuadPart < 16 ||
+        fileSize.QuadPart > MENU_CACHE_MAX_FILE) {
+        CloseHandle(hFile);
+        return;
+    }
+    size = (DWORD)fileSize.QuadPart;
+    buf = (BYTE*)HeapAlloc(GetProcessHeap(), 0, size);
+    if (!buf) { CloseHandle(hFile); return; }
+    if (!ReadFile(hFile, buf, size, &read, NULL) || read != size) {
+        HeapFree(GetProcessHeap(), 0, buf);
+        CloseHandle(hFile);
+        return;
+    }
+    CloseHandle(hFile);
+
+    r.p = buf;
+    r.end = buf + size;
+    r.failed = FALSE;
+
+    if (!CacheRead(&r, magic, sizeof magic) || memcmp(magic, MENU_CACHE_MAGIC, sizeof magic) != 0)
+        goto bad;
+    if (!CacheReadU32(&r, &version) || version != MENU_CACHE_VERSION) goto bad;
+    if (!CacheReadU32(&r, &count) || count > MENU_CACHE_MAX_ENTRIES) goto bad;
+
+    for (i = 0; i < count; i++) {
+        MenuCacheEntry e;
+        DWORD keyLen = 0;
+        DWORD blobSize;
+
+        ZeroMemory(&e, sizeof e);
+        if (!CacheReadU32(&r, &keyLen) || keyLen == 0 || keyLen > MAX_PATH_LEN) goto bad;
+        if (!CacheRead(&r, e.key, keyLen * sizeof(WCHAR))) goto bad;
+        e.key[MAX_PATH_LEN - 1] = L'\0';
+        if (!CacheReadU64(&r, &e.srcSize)) goto bad;
+        if (!CacheReadU64(&r, &e.srcTime)) goto bad;
+        if (!CacheReadU32(&r, &e.width)) goto bad;
+        if (!CacheReadU32(&r, &e.height)) goto bad;
+        if (!CacheReadU32(&r, &e.infoSize)) goto bad;
+        if (!CacheReadU32(&r, &e.bitsSize)) goto bad;
+
+        if (e.width == 0 || e.width > 4096 || e.height == 0 || e.height > 4096) goto bad;
+        if (e.infoSize < sizeof(BITMAPINFOHEADER) || e.infoSize > MENU_CACHE_MAX_BLOB) goto bad;
+        if (e.bitsSize == 0 || e.bitsSize > MENU_CACHE_MAX_BLOB) goto bad;
+        blobSize = e.infoSize + e.bitsSize;
+        if (blobSize < e.infoSize || blobSize > MENU_CACHE_MAX_BLOB) goto bad;
+
+        e.blob = (BYTE*)HeapAlloc(GetProcessHeap(), 0, blobSize);
+        if (!e.blob) goto bad;
+        if (!CacheRead(&r, e.blob, e.infoSize) ||
+            !CacheRead(&r, e.blob + e.infoSize, e.bitsSize)) {
+            HeapFree(GetProcessHeap(), 0, e.blob);
+            goto bad;
+        }
+        if (DibBitsBytes((const BITMAPINFOHEADER*)e.blob) != e.bitsSize) {
+            HeapFree(GetProcessHeap(), 0, e.blob);
+            goto bad;
+        }
+
+        g_menuCache[g_menuCacheCount++] = e;
+    }
+
+    if (g_timingOn) {
+        g_timing.menuCacheEntries = g_menuCacheCount;
+        g_timing.menuCacheBytes = size;
+        TimingMark("menu: cache loaded entries=%d bytes=%lu ms=%.3f",
+                   g_menuCacheCount, (unsigned long)size, TimingNowMs() - t0);
+    }
+
+    HeapFree(GetProcessHeap(), 0, buf);
+    return;
+
+bad:
+    MenuCacheRelease();
+    HeapFree(GetProcessHeap(), 0, buf);
+    if (g_timingOn) TimingMark("menu: cache discarded (damaged)");
+}
+
+static HBITMAP MenuCacheDecode(const MenuCacheEntry* e) {
+    BITMAPINFO* info;
+    HDC hdc;
+    HBITMAP hBitmap;
+
+    if (!e->blob || e->infoSize < sizeof(BITMAPINFOHEADER)) return NULL;
+    info = (BITMAPINFO*)e->blob;
+
+    hdc = GetDC(NULL);
+    if (!hdc) return NULL;
+    hBitmap = CreateDIBitmap(hdc, &info->bmiHeader, CBM_INIT,
+                             e->blob + e->infoSize, info, DIB_RGB_COLORS);
+    ReleaseDC(NULL, hdc);
+    return hBitmap;
+}
+
+// Returns a bitmap for a cache hit, or NULL when the entry is missing/stale.
+static HBITMAP MenuCacheGet(const WCHAR* key, ULONGLONG srcSize, ULONGLONG srcTime,
+                            DWORD width, DWORD height) {
+    int i;
+    double t0;
+
+    MenuCacheLoad();
+    for (i = 0; i < g_menuCacheCount; i++) {
+        const MenuCacheEntry* e = &g_menuCache[i];
+
+        if (e->width != width || e->height != height) continue;
+        if (e->srcSize != srcSize || e->srcTime != srcTime) continue;
+        if (_wcsicmp(e->key, key) != 0) continue;
+
+        t0 = TimingBegin();
+        {
+            HBITMAP hBitmap = MenuCacheDecode(e);
+            if (!hBitmap) continue;    // damaged entry: treat as a miss
+            if (g_timingOn) {
+                g_timing.menuCacheHits++;
+                g_timing.menuBitmapDecodeMs += TimingNowMs() - t0;
+            }
+            return hBitmap;
+        }
+    }
+    if (g_timingOn) g_timing.menuCacheMisses++;
+    return NULL;
+}
+
+// Capture the finished menu bitmap as a DIB.  CaptureDib() stores the rows the
+// way GetDIBits hands them out, which is exactly what CreateDIBitmap() expects,
+// so a rebuilt bitmap is pixel-identical to the drawn one.
+static void MenuCachePut(const WCHAR* key, ULONGLONG srcSize, ULONGLONG srcTime,
+                         DWORD width, DWORD height, HBITMAP hBitmap) {
+    MenuCacheEntry entry;
+    BITMAPINFO* info = NULL;
+    void* bits = NULL;
+    DWORD infoSize = 0, bitsSize = 0;
+    BITMAP bm;
+    HDC hdc;
+    int stage = 0;
+    int i;
+
+    if (!hBitmap) return;
+    MenuCacheLoad();
+    if (!GetObjectW(hBitmap, sizeof bm, &bm)) return;
+    if (bm.bmWidth <= 0 || bm.bmHeight <= 0) return;
+
+    hdc = GetDC(NULL);
+    if (!hdc) return;
+    ZeroMemory(&entry, sizeof entry);
+    if (!CaptureDib(hdc, hBitmap, bm.bmHeight, &info, &infoSize, &bits, &bitsSize, &stage)) {
+        ReleaseDC(NULL, hdc);
+        if (g_timingOn) TimingMark("menu: bitmap capture failed stage=%d", stage);
+        return;
+    }
+    ReleaseDC(NULL, hdc);
+
+    entry.blob = (BYTE*)HeapAlloc(GetProcessHeap(), 0, (size_t)infoSize + bitsSize);
+    if (!entry.blob) {
+        HeapFree(GetProcessHeap(), 0, info);
+        HeapFree(GetProcessHeap(), 0, bits);
+        return;
+    }
+    CopyMemory(entry.blob, info, infoSize);
+    CopyMemory(entry.blob + infoSize, bits, bitsSize);
+    HeapFree(GetProcessHeap(), 0, info);
+    HeapFree(GetProcessHeap(), 0, bits);
+
+    wcscpy_s(entry.key, MAX_PATH_LEN, key);
+    entry.srcSize = srcSize;
+    entry.srcTime = srcTime;
+    entry.width = width;
+    entry.height = height;
+    entry.infoSize = infoSize;
+    entry.bitsSize = bitsSize;
+
+    for (i = 0; i < g_menuCacheCount; i++) {
+        if (g_menuCache[i].width != width || g_menuCache[i].height != height) continue;
+        if (_wcsicmp(g_menuCache[i].key, entry.key) != 0) continue;
+        /* keep the first slot and replace its content */
+        if (g_menuCache[i].blob) HeapFree(GetProcessHeap(), 0, g_menuCache[i].blob);
+        g_menuCache[i] = entry;
+        g_menuCacheDirty = TRUE;
+        return;
+    }
+
+    if (g_menuCacheCount >= MENU_CACHE_MAX_ENTRIES) {
+        /* No room: drop the entry instead of growing without bound. */
+        HeapFree(GetProcessHeap(), 0, entry.blob);
+        return;
+    }
+    g_menuCache[g_menuCacheCount++] = entry;
+    g_menuCacheDirty = TRUE;
+}
+
+// Called once on the way out; writes through a temporary file so a second
+// instance or a crash can never leave a half written cache.
+static void MenuCacheSave(void) {
+    WCHAR path[MAX_PATH];
+    WCHAR tmpPath[MAX_PATH];
+    BYTE* buf = NULL;
+    size_t total = 16;
+    int i;
+    HANDLE hFile;
+    DWORD written = 0;
+    BOOL ok = FALSE;
+    double t0 = TimingBegin();
+
+    if (!g_menuCacheDirty || g_menuCacheCount == 0) return;
+    g_menuCacheDirty = FALSE;
+
+    for (i = 0; i < g_menuCacheCount; i++) {
+        const MenuCacheEntry* e = &g_menuCache[i];
+        total += 4 + (size_t)(wcslen(e->key) + 1) * sizeof(WCHAR)
+               + 8 + 8 + 16 + (size_t)e->infoSize + e->bitsSize;
+    }
+    if (total > MENU_CACHE_MAX_FILE) return;
+
+    buf = (BYTE*)HeapAlloc(GetProcessHeap(), 0, total);
+    if (!buf) return;
+
+    {
+        IconCacheWriter w;
+        w.p = buf;
+        w.end = buf + total;
+        w.failed = FALSE;
+
+        ok = CacheWrite(&w, MENU_CACHE_MAGIC, 8)
+          && CacheWriteU32(&w, MENU_CACHE_VERSION)
+          && CacheWriteU32(&w, (DWORD)g_menuCacheCount);
+
+        for (i = 0; ok && i < g_menuCacheCount; i++) {
+            const MenuCacheEntry* e = &g_menuCache[i];
+            DWORD keyLen = (DWORD)(wcslen(e->key) + 1);
+
+            ok = CacheWriteU32(&w, keyLen)
+              && CacheWrite(&w, e->key, keyLen * sizeof(WCHAR))
+              && CacheWriteU64(&w, e->srcSize)
+              && CacheWriteU64(&w, e->srcTime)
+              && CacheWriteU32(&w, e->width)
+              && CacheWriteU32(&w, e->height)
+              && CacheWriteU32(&w, e->infoSize)
+              && CacheWriteU32(&w, e->bitsSize)
+              && CacheWrite(&w, e->blob, e->infoSize)
+              && CacheWrite(&w, e->blob + e->infoSize, e->bitsSize);
+        }
+        ok = ok && (w.p == w.end) && !w.failed;
+    }
+    if (!ok) {
+        HeapFree(GetProcessHeap(), 0, buf);
+        return;
+    }
+
+    GetMenuCachePath(path, MAX_PATH);
+    wcscpy_s(tmpPath, MAX_PATH, path);
+    wcscat_s(tmpPath, MAX_PATH, L".tmp");
+
+    hFile = CreateFileW(tmpPath, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                        FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hFile != INVALID_HANDLE_VALUE) {
+        BOOL wrote = WriteFile(hFile, buf, (DWORD)total, &written, NULL) && written == (DWORD)total;
+        CloseHandle(hFile);
+        if (wrote && MoveFileExW(tmpPath, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            /* cache is in place */
+        } else {
+            DeleteFileW(tmpPath);
+        }
+    }
+
+    HeapFree(GetProcessHeap(), 0, buf);
+
+    if (g_timingOn) {
+        TimingMark("menu: cache saved entries=%d bytes=%lu ms=%.3f",
+                   g_menuCacheCount, (unsigned long)total, TimingSpan(t0, NULL));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Resolved-command cache (F4Menu.paths.cache)
+//
+// Resolving a command line is not free: SplitCommandLine probes every prefix
+// that could be a path, ResolveBareCommand may scan the whole PATH/PATHEXT
+// list, and $(...) starts a command interpreter.  Config mode and the "more
+// programs" submenu resolve every program, so the answer is stored on disk:
+// the key is the environment-expanded Path/Icon text (a %VAR% change therefore
+// invalidates the entry), the directory context is fingerprinted separately,
+// and a resolved path is only trusted for a while (12 hours when it named an
+// existing file, 10 minutes when the search found nothing - an app that gets
+// installed later should show up soon).  A raw INI edit changes the key, so no
+// separate INI timestamp is needed.
+// ---------------------------------------------------------------------------
+
+#define PATH_CACHE_MAX_ENTRIES 128
+#define PATH_CACHE_MAX_FILE    (2u << 20)
+#define PATH_CACHE_MAGIC       "F4PTHC01"
+#define PATH_CACHE_VERSION     1u
+#define PATH_CACHE_FOUND_TTL   (12ull * 60 * 60 * 1000)   /* ms */
+#define PATH_CACHE_MISS_TTL    (10ull * 60 * 1000)        /* ms */
+#define TICKS_PER_MS           10000ull
+
+typedef struct {
+    WCHAR envPath[MAX_COMMAND_LEN];   /* Path with %ENV% expanded, $(...) intact */
+    WCHAR envIcon[MAX_PATH_LEN];
+    WCHAR resProgram[MAX_PATH_LEN];
+    WCHAR resArgs[MAX_PARAM_LEN];
+    WCHAR resIcon[MAX_PATH_LEN];
+    BOOL existed;
+    ULONGLONG stamp;                  /* system time in 100 ns units */
+} PathCacheEntry;
+
+static PathCacheEntry g_pathCache[PATH_CACHE_MAX_ENTRIES];
+static int g_pathCacheCount = 0;
+static BOOL g_pathCacheLoaded = FALSE;
+static BOOL g_pathCacheDirty = FALSE;
+static ULONG g_pathCacheFingerprint = 0;
+
+static ULONGLONG CacheNowTicks(void) {
+    FILETIME ft;
+    ULARGE_INTEGER v;
+
+    GetSystemTimeAsFileTime(&ft);
+    v.LowPart = ft.dwLowDateTime;
+    v.HighPart = ft.dwHighDateTime;
+    return v.QuadPart;
+}
+
+static ULONG PathCacheHashText(ULONG h, const WCHAR* text) {
+    if (!text) return h;
+    while (*text) {
+        h ^= (ULONG)(unsigned short)(*text);
+        h *= 16777619u;      /* FNV-1a */
+        text++;
+    }
+    h ^= 0xFFu;
+    h *= 16777619u;
+    return h;
+}
+
+static ULONG PathCacheHashEnv(ULONG h, const WCHAR* name) {
+    WCHAR value[512];      /* not "small": the old Windows headers define that as char */
+    WCHAR* big;
+    DWORD len = GetEnvironmentVariableW(name, value, 512);
+
+    if (len == 0) return h;
+    if (len < 512) return PathCacheHashText(h, value);
+
+    big = (WCHAR*)HeapAlloc(GetProcessHeap(), 0, ((size_t)len + 1) * sizeof(WCHAR));
+    if (!big) return h;
+    if (GetEnvironmentVariableW(name, big, len + 1) > 0) h = PathCacheHashText(h, big);
+    HeapFree(GetProcessHeap(), 0, big);
+    return h;
+}
+
+// Everything except the command text itself that can change what a bare name
+// resolves to: PATH/PATHEXT, the program directory and the current directory
+// are the places the search looks in, and the system directories follow the
+// environment.
+static ULONG PathCacheFingerprint(void) {
+    ULONG h = 2166136261u;
+    WCHAR buf[MAX_PATH];
+
+    h = PathCacheHashEnv(h, L"PATH");
+    h = PathCacheHashEnv(h, L"PATHEXT");
+    h = PathCacheHashEnv(h, L"SystemRoot");
+
+    GetModuleFileNameW(NULL, buf, MAX_PATH);
+    h = PathCacheHashText(h, buf);
+    if (GetCurrentDirectoryW(MAX_PATH, buf)) h = PathCacheHashText(h, buf);
+    if (GetSystemDirectoryW(buf, MAX_PATH)) h = PathCacheHashText(h, buf);
+    if (GetWindowsDirectoryW(buf, MAX_PATH)) h = PathCacheHashText(h, buf);
+    return h;
+}
+
+static void PathCacheRelease(void) {
+    g_pathCacheCount = 0;
+}
+
+static BOOL PathCacheReadString(IconCacheReader* r, WCHAR* dst, DWORD maxChars) {
+    DWORD len = 0;
+
+    if (!CacheReadU32(r, &len)) return FALSE;
+    if (len == 0 || len > maxChars) return FALSE;
+    if (!CacheRead(r, dst, len * sizeof(WCHAR))) return FALSE;
+    dst[len - 1] = L'\0';    /* the writer stores the terminator as last char */
+    return TRUE;
+}
+
+// A missing or stale cache file is not an error: the commands are resolved
+// again and the file is rewritten at exit.
+static void PathCacheLoad(void) {
+    WCHAR path[MAX_PATH];
+    HANDLE hFile;
+    LARGE_INTEGER fileSize;
+    BYTE* buf = NULL;
+    DWORD size = 0, read = 0;
+    IconCacheReader r;
+    BYTE magic[8];
+    DWORD version = 0, count = 0, i;
+    ULONG fingerprint = 0;
+    double t0 = TimingBegin();
+
+    if (g_pathCacheLoaded) return;
+    g_pathCacheLoaded = TRUE;
+    g_pathCacheFingerprint = PathCacheFingerprint();
+
+    GetPathCachePath(path, MAX_PATH);
+    hFile = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+                        FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hFile == INVALID_HANDLE_VALUE) return;
+
+    if (!GetFileSizeEx(hFile, &fileSize) || fileSize.QuadPart < 24 ||
+        fileSize.QuadPart > PATH_CACHE_MAX_FILE) {
+        CloseHandle(hFile);
+        return;
+    }
+    size = (DWORD)fileSize.QuadPart;
+    buf = (BYTE*)HeapAlloc(GetProcessHeap(), 0, size);
+    if (!buf) { CloseHandle(hFile); return; }
+    if (!ReadFile(hFile, buf, size, &read, NULL) || read != size) {
+        HeapFree(GetProcessHeap(), 0, buf);
+        CloseHandle(hFile);
+        return;
+    }
+    CloseHandle(hFile);
+
+    r.p = buf;
+    r.end = buf + size;
+    r.failed = FALSE;
+
+    if (!CacheRead(&r, magic, sizeof magic) || memcmp(magic, PATH_CACHE_MAGIC, sizeof magic) != 0)
+        goto bad;
+    if (!CacheReadU32(&r, &version) || version != PATH_CACHE_VERSION) goto bad;
+    if (!CacheReadU32(&r, &fingerprint)) goto bad;
+    if (fingerprint != g_pathCacheFingerprint) {
+        /* PATH/PATHEXT/directory context changed: start from scratch. */
+        HeapFree(GetProcessHeap(), 0, buf);
+        if (g_timingOn) TimingMark("paths: cache fingerprint changed, ignored");
+        return;
+    }
+    if (!CacheReadU32(&r, &count) || count > PATH_CACHE_MAX_ENTRIES) goto bad;
+
+    for (i = 0; i < count; i++) {
+        PathCacheEntry e;
+        DWORD existed = 0;
+
+        ZeroMemory(&e, sizeof e);
+        if (!PathCacheReadString(&r, e.envPath, MAX_COMMAND_LEN)) goto bad;
+        if (!PathCacheReadString(&r, e.envIcon, MAX_PATH_LEN)) goto bad;
+        if (!PathCacheReadString(&r, e.resProgram, MAX_PATH_LEN)) goto bad;
+        if (!PathCacheReadString(&r, e.resArgs, MAX_PARAM_LEN)) goto bad;
+        if (!PathCacheReadString(&r, e.resIcon, MAX_PATH_LEN)) goto bad;
+        if (!CacheReadU32(&r, &existed)) goto bad;
+        if (!CacheReadU64(&r, &e.stamp)) goto bad;
+        e.existed = existed ? TRUE : FALSE;
+
+        g_pathCache[g_pathCacheCount++] = e;
+    }
+
+    if (g_timingOn) {
+        g_timing.pathCacheEntries = g_pathCacheCount;
+        TimingMark("paths: cache loaded entries=%d bytes=%lu ms=%.3f",
+                   g_pathCacheCount, (unsigned long)size, TimingNowMs() - t0);
+    }
+
+    HeapFree(GetProcessHeap(), 0, buf);
+    return;
+
+bad:
+    PathCacheRelease();
+    HeapFree(GetProcessHeap(), 0, buf);
+    if (g_timingOn) TimingMark("paths: cache discarded (damaged)");
+}
+
+// Fill prog->resolved* from the cache when a matching, still fresh entry exists.
+static BOOL PathCacheGet(const WCHAR* envPath, const WCHAR* envIcon, ProgramConfig* prog) {
+    int i;
+    ULONGLONG now;
+
+    PathCacheLoad();
+    now = CacheNowTicks();
+
+    for (i = 0; i < g_pathCacheCount; i++) {
+        const PathCacheEntry* e = &g_pathCache[i];
+        ULONGLONG ttl;
+
+        if (wcscmp(e->envPath, envPath) != 0 || wcscmp(e->envIcon, envIcon) != 0) continue;
+
+        ttl = (e->existed ? PATH_CACHE_FOUND_TTL : PATH_CACHE_MISS_TTL) * TICKS_PER_MS;
+        if (now < e->stamp || now - e->stamp > ttl) {
+            /* stale: resolve again (and overwrite the entry) */
+            if (g_timingOn) g_timing.pathCacheMisses++;
+            return FALSE;
+        }
+
+        wcscpy_s(prog->resolvedProgram, MAX_PATH_LEN, e->resProgram);
+        wcscpy_s(prog->resolvedArgs, MAX_PARAM_LEN, e->resArgs);
+        wcscpy_s(prog->resolvedIcon, MAX_PATH_LEN, e->resIcon);
+        prog->resolved = TRUE;
+        if (g_timingOn) g_timing.pathCacheHits++;
+        return TRUE;
+    }
+
+    if (g_timingOn) g_timing.pathCacheMisses++;
+    return FALSE;
+}
+
+static void PathCachePut(const WCHAR* envPath, const WCHAR* envIcon, const ProgramConfig* prog) {
+    PathCacheEntry entry;
+    int i;
+
+    PathCacheLoad();
+    ZeroMemory(&entry, sizeof entry);
+    wcscpy_s(entry.envPath, MAX_COMMAND_LEN, envPath);
+    wcscpy_s(entry.envIcon, MAX_PATH_LEN, envIcon);
+    wcscpy_s(entry.resProgram, MAX_PATH_LEN, prog->resolvedProgram);
+    wcscpy_s(entry.resArgs, MAX_PARAM_LEN, prog->resolvedArgs);
+    wcscpy_s(entry.resIcon, MAX_PATH_LEN, prog->resolvedIcon);
+    entry.existed = (prog->resolvedProgram[0] && PathExists(prog->resolvedProgram));
+    entry.stamp = CacheNowTicks();
+
+    for (i = 0; i < g_pathCacheCount; i++) {
+        if (wcscmp(g_pathCache[i].envPath, entry.envPath) != 0) continue;
+        if (wcscmp(g_pathCache[i].envIcon, entry.envIcon) != 0) continue;
+        g_pathCache[i] = entry;
+        g_pathCacheDirty = TRUE;
+        return;
+    }
+
+    if (g_pathCacheCount >= PATH_CACHE_MAX_ENTRIES) {
+        /* Replace the oldest entry instead of growing without bound. */
+        int oldest = 0;
+        for (i = 1; i < g_pathCacheCount; i++) {
+            if (g_pathCache[i].stamp < g_pathCache[oldest].stamp) oldest = i;
+        }
+        g_pathCache[oldest] = entry;
+        g_pathCacheDirty = TRUE;
+        return;
+    }
+
+    g_pathCache[g_pathCacheCount++] = entry;
+    g_pathCacheDirty = TRUE;
+}
+
+// Called once on the way out; writes through a temporary file so a second
+// instance or a crash can never leave a half written cache.
+static void PathCacheSave(void) {
+    WCHAR path[MAX_PATH];
+    WCHAR tmpPath[MAX_PATH];
+    BYTE* buf = NULL;
+    size_t total = 20;
+    int i;
+    HANDLE hFile;
+    DWORD written = 0;
+    BOOL ok = FALSE;
+    double t0 = TimingBegin();
+
+    if (!g_pathCacheDirty || g_pathCacheCount == 0) return;
+    g_pathCacheDirty = FALSE;
+
+    g_pathCacheFingerprint = PathCacheFingerprint();
+
+    for (i = 0; i < g_pathCacheCount; i++) {
+        const PathCacheEntry* e = &g_pathCache[i];
+        total += 5 * 4 + 4 + 8
+               + (size_t)(wcslen(e->envPath) + 1) * sizeof(WCHAR)
+               + (size_t)(wcslen(e->envIcon) + 1) * sizeof(WCHAR)
+               + (size_t)(wcslen(e->resProgram) + 1) * sizeof(WCHAR)
+               + (size_t)(wcslen(e->resArgs) + 1) * sizeof(WCHAR)
+               + (size_t)(wcslen(e->resIcon) + 1) * sizeof(WCHAR);
+    }
+    if (total > PATH_CACHE_MAX_FILE) return;
+
+    buf = (BYTE*)HeapAlloc(GetProcessHeap(), 0, total);
+    if (!buf) return;
+
+    {
+        IconCacheWriter w;
+        w.p = buf;
+        w.end = buf + total;
+        w.failed = FALSE;
+
+        ok = CacheWrite(&w, PATH_CACHE_MAGIC, 8)
+          && CacheWriteU32(&w, PATH_CACHE_VERSION)
+          && CacheWriteU32(&w, g_pathCacheFingerprint)
+          && CacheWriteU32(&w, (DWORD)g_pathCacheCount);
+
+        for (i = 0; ok && i < g_pathCacheCount; i++) {
+            const PathCacheEntry* e = &g_pathCache[i];
+            DWORD len;
+
+            len = (DWORD)(wcslen(e->envPath) + 1);
+            ok = CacheWriteU32(&w, len) && CacheWrite(&w, e->envPath, len * sizeof(WCHAR));
+            if (!ok) break;
+            len = (DWORD)(wcslen(e->envIcon) + 1);
+            ok = CacheWriteU32(&w, len) && CacheWrite(&w, e->envIcon, len * sizeof(WCHAR));
+            if (!ok) break;
+            len = (DWORD)(wcslen(e->resProgram) + 1);
+            ok = CacheWriteU32(&w, len) && CacheWrite(&w, e->resProgram, len * sizeof(WCHAR));
+            if (!ok) break;
+            len = (DWORD)(wcslen(e->resArgs) + 1);
+            ok = CacheWriteU32(&w, len) && CacheWrite(&w, e->resArgs, len * sizeof(WCHAR));
+            if (!ok) break;
+            len = (DWORD)(wcslen(e->resIcon) + 1);
+            ok = CacheWriteU32(&w, len) && CacheWrite(&w, e->resIcon, len * sizeof(WCHAR));
+            if (!ok) break;
+            ok = CacheWriteU32(&w, e->existed ? 1u : 0u)
+              && CacheWriteU64(&w, e->stamp);
+        }
+        ok = ok && (w.p == w.end) && !w.failed;
+    }
+    if (!ok) {
+        HeapFree(GetProcessHeap(), 0, buf);
+        return;
+    }
+
+    GetPathCachePath(path, MAX_PATH);
+    wcscpy_s(tmpPath, MAX_PATH, path);
+    wcscat_s(tmpPath, MAX_PATH, L".tmp");
+
+    hFile = CreateFileW(tmpPath, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                        FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hFile != INVALID_HANDLE_VALUE) {
+        BOOL wrote = WriteFile(hFile, buf, (DWORD)total, &written, NULL) && written == (DWORD)total;
+        CloseHandle(hFile);
+        if (wrote && MoveFileExW(tmpPath, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            /* cache is in place */
+        } else {
+            DeleteFileW(tmpPath);
+        }
+    }
+
+    HeapFree(GetProcessHeap(), 0, buf);
+
+    if (g_timingOn) {
+        TimingMark("paths: cache saved entries=%d bytes=%lu ms=%.3f",
+                   g_pathCacheCount, (unsigned long)total, TimingSpan(t0, NULL));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// $(...) answer cache (F4Menu.subst.cache)
+//
+// A $(...) value starts cmd.exe and waits for it, which is the most expensive
+// thing LoadPrograms can do.  The answer is stored on disk and reused for
+// F4MENU_SUBST_TTL_MIN minutes (default 60, 0 disables the cache).  The raw
+// command text is the key; a command that starts producing a different answer
+// is picked up when the TTL expires.  The value is cached in memory as well
+// (g_lastSub*) so Path and Icon sharing one command still run it once.
+// ---------------------------------------------------------------------------
+
+#define SUBST_CACHE_MAX_ENTRIES 128
+#define SUBST_CACHE_MAX_FILE    (1u << 20)
+#define SUBST_CACHE_MAGIC       "F4SUBC01"
+#define SUBST_CACHE_VERSION     1u
+#define SUBST_CACHE_MAX_OUTPUT  (MAX_PATH_LEN * 2)
+
+typedef struct {
+    WCHAR command[MAX_PATH_LEN];
+    WCHAR output[SUBST_CACHE_MAX_OUTPUT];
+    ULONGLONG stamp;
+} SubstCacheEntry;
+
+static SubstCacheEntry g_substCache[SUBST_CACHE_MAX_ENTRIES];
+static int g_substCacheCount = 0;
+static BOOL g_substCacheLoaded = FALSE;
+static BOOL g_substCacheDirty = FALSE;
+static ULONGLONG g_substTtlMs = 0;
+static BOOL g_substTtlReady = FALSE;
+
+static ULONGLONG SubstTtlMs(void) {
+    WCHAR buf[64];
+    DWORD len;
+    int minutes;
+
+    if (g_substTtlReady) return g_substTtlMs;
+    g_substTtlReady = TRUE;
+    g_substTtlMs = 60ull * 60 * 1000;          /* one hour by default */
+
+    len = GetEnvironmentVariableW(L"F4MENU_SUBST_TTL_MIN", buf, 64);
+    if (len > 0 && len < 64) {
+        minutes = _wtoi(buf);
+        if (minutes < 0) minutes = 0;
+        g_substTtlMs = (ULONGLONG)minutes * 60ull * 1000;
+    }
+    return g_substTtlMs;
+}
+
+static BOOL SubstCacheReadString(IconCacheReader* r, WCHAR* dst, DWORD maxChars) {
+    DWORD len = 0;
+
+    if (!CacheReadU32(r, &len)) return FALSE;
+    if (len == 0 || len > maxChars) return FALSE;
+    if (!CacheRead(r, dst, len * sizeof(WCHAR))) return FALSE;
+    dst[len - 1] = L'\0';
+    return TRUE;
+}
+
+static void SubstCacheLoad(void) {
+    WCHAR path[MAX_PATH];
+    HANDLE hFile;
+    LARGE_INTEGER fileSize;
+    BYTE* buf = NULL;
+    DWORD size = 0, read = 0;
+    IconCacheReader r;
+    BYTE magic[8];
+    DWORD version = 0, count = 0, i;
+    double t0 = TimingBegin();
+
+    if (g_substCacheLoaded) return;
+    g_substCacheLoaded = TRUE;
+
+    GetSubstCachePath(path, MAX_PATH);
+    hFile = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+                        FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hFile == INVALID_HANDLE_VALUE) return;
+
+    if (!GetFileSizeEx(hFile, &fileSize) || fileSize.QuadPart < 20 ||
+        fileSize.QuadPart > SUBST_CACHE_MAX_FILE) {
+        CloseHandle(hFile);
+        return;
+    }
+    size = (DWORD)fileSize.QuadPart;
+    buf = (BYTE*)HeapAlloc(GetProcessHeap(), 0, size);
+    if (!buf) { CloseHandle(hFile); return; }
+    if (!ReadFile(hFile, buf, size, &read, NULL) || read != size) {
+        HeapFree(GetProcessHeap(), 0, buf);
+        CloseHandle(hFile);
+        return;
+    }
+    CloseHandle(hFile);
+
+    r.p = buf;
+    r.end = buf + size;
+    r.failed = FALSE;
+
+    if (!CacheRead(&r, magic, sizeof magic) || memcmp(magic, SUBST_CACHE_MAGIC, sizeof magic) != 0)
+        goto bad;
+    if (!CacheReadU32(&r, &version) || version != SUBST_CACHE_VERSION) goto bad;
+    if (!CacheReadU32(&r, &count) || count > SUBST_CACHE_MAX_ENTRIES) goto bad;
+
+    for (i = 0; i < count; i++) {
+        SubstCacheEntry e;
+
+        ZeroMemory(&e, sizeof e);
+        if (!SubstCacheReadString(&r, e.command, MAX_PATH_LEN)) goto bad;
+        if (!SubstCacheReadString(&r, e.output, SUBST_CACHE_MAX_OUTPUT)) goto bad;
+        if (!CacheReadU64(&r, &e.stamp)) goto bad;
+        g_substCache[g_substCacheCount++] = e;
+    }
+
+    if (g_timingOn) {
+        TimingMark("subst: cache loaded entries=%d bytes=%lu ms=%.3f",
+                   g_substCacheCount, (unsigned long)size, TimingNowMs() - t0);
+    }
+
+    HeapFree(GetProcessHeap(), 0, buf);
+    return;
+
+bad:
+    g_substCacheCount = 0;
+    HeapFree(GetProcessHeap(), 0, buf);
+    if (g_timingOn) TimingMark("subst: cache discarded (damaged)");
+}
+
+static BOOL SubstCacheGet(const WCHAR* command, WCHAR* out, DWORD outChars) {
+    int i;
+    ULONGLONG ttl = SubstTtlMs();
+    ULONGLONG ttlTicks;
+    ULONGLONG now;
+
+    if (ttl == 0 || !command || !*command) return FALSE;
+
+    SubstCacheLoad();
+    ttlTicks = ttl * TICKS_PER_MS;
+    now = CacheNowTicks();
+
+    for (i = 0; i < g_substCacheCount; i++) {
+        const SubstCacheEntry* e = &g_substCache[i];
+
+        if (wcscmp(e->command, command) != 0) continue;
+        if (now < e->stamp || now - e->stamp > ttlTicks) return FALSE;   /* stale */
+        wcsncpy_s(out, outChars, e->output, _TRUNCATE);
+        if (g_timingOn) g_timing.substPersistHits++;
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static void SubstCachePut(const WCHAR* command, const WCHAR* output) {
+    SubstCacheEntry entry;
+    int i;
+
+    if (SubstTtlMs() == 0 || !command || !*command) return;
+
+    SubstCacheLoad();
+    ZeroMemory(&entry, sizeof entry);
+    wcscpy_s(entry.command, MAX_PATH_LEN, command);
+    wcsncpy_s(entry.output, SUBST_CACHE_MAX_OUTPUT, output, _TRUNCATE);
+    entry.stamp = CacheNowTicks();
+
+    for (i = 0; i < g_substCacheCount; i++) {
+        if (wcscmp(g_substCache[i].command, entry.command) != 0) continue;
+        g_substCache[i] = entry;
+        g_substCacheDirty = TRUE;
+        return;
+    }
+
+    if (g_substCacheCount >= SUBST_CACHE_MAX_ENTRIES) {
+        int oldest = 0;
+        for (i = 1; i < g_substCacheCount; i++) {
+            if (g_substCache[i].stamp < g_substCache[oldest].stamp) oldest = i;
+        }
+        g_substCache[oldest] = entry;
+        g_substCacheDirty = TRUE;
+        return;
+    }
+
+    g_substCache[g_substCacheCount++] = entry;
+    g_substCacheDirty = TRUE;
+}
+
+static void SubstCacheSave(void) {
+    WCHAR path[MAX_PATH];
+    WCHAR tmpPath[MAX_PATH];
+    BYTE* buf = NULL;
+    size_t total = 16;
+    int i;
+    HANDLE hFile;
+    DWORD written = 0;
+    BOOL ok = FALSE;
+    double t0 = TimingBegin();
+
+    if (!g_substCacheDirty || g_substCacheCount == 0) return;
+    g_substCacheDirty = FALSE;
+
+    for (i = 0; i < g_substCacheCount; i++) {
+        const SubstCacheEntry* e = &g_substCache[i];
+        total += 4 + 4 + 8
+               + (size_t)(wcslen(e->command) + 1) * sizeof(WCHAR)
+               + (size_t)(wcslen(e->output) + 1) * sizeof(WCHAR);
+    }
+    if (total > SUBST_CACHE_MAX_FILE) return;
+
+    buf = (BYTE*)HeapAlloc(GetProcessHeap(), 0, total);
+    if (!buf) return;
+
+    {
+        IconCacheWriter w;
+        w.p = buf;
+        w.end = buf + total;
+        w.failed = FALSE;
+
+        ok = CacheWrite(&w, SUBST_CACHE_MAGIC, 8)
+          && CacheWriteU32(&w, SUBST_CACHE_VERSION)
+          && CacheWriteU32(&w, (DWORD)g_substCacheCount);
+
+        for (i = 0; ok && i < g_substCacheCount; i++) {
+            const SubstCacheEntry* e = &g_substCache[i];
+            DWORD len;
+
+            len = (DWORD)(wcslen(e->command) + 1);
+            ok = CacheWriteU32(&w, len) && CacheWrite(&w, e->command, len * sizeof(WCHAR));
+            if (!ok) break;
+            len = (DWORD)(wcslen(e->output) + 1);
+            ok = CacheWriteU32(&w, len) && CacheWrite(&w, e->output, len * sizeof(WCHAR));
+            if (!ok) break;
+            ok = CacheWriteU64(&w, e->stamp);
+        }
+        ok = ok && (w.p == w.end) && !w.failed;
+    }
+    if (!ok) {
+        HeapFree(GetProcessHeap(), 0, buf);
+        return;
+    }
+
+    GetSubstCachePath(path, MAX_PATH);
+    wcscpy_s(tmpPath, MAX_PATH, path);
+    wcscat_s(tmpPath, MAX_PATH, L".tmp");
+
+    hFile = CreateFileW(tmpPath, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                        FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hFile != INVALID_HANDLE_VALUE) {
+        BOOL wrote = WriteFile(hFile, buf, (DWORD)total, &written, NULL) && written == (DWORD)total;
+        CloseHandle(hFile);
+        if (wrote && MoveFileExW(tmpPath, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            /* cache is in place */
+        } else {
+            DeleteFileW(tmpPath);
+        }
+    }
+
+    HeapFree(GetProcessHeap(), 0, buf);
+
+    if (g_timingOn) {
+        TimingMark("subst: cache saved entries=%d bytes=%lu ms=%.3f",
+                   g_substCacheCount, (unsigned long)total, TimingSpan(t0, NULL));
+    }
 }
 
 // Size and last write time of the icon source, or FALSE when the file cannot
@@ -2472,51 +3968,103 @@ static BOOL IconPersistStat(const WCHAR* filePath, ULONGLONG* size, ULONGLONG* t
     return TRUE;
 }
 
-// Load icon from path (format: "path,index")
-HICON LoadIconFromPath(const WCHAR* iconPath) {
+// Expand "<file>,<index>" into the canonical key, the source file and its
+// stat.  The menu bitmap cache and the icon cache share this key.
+static void ParseIconValue(const WCHAR* iconPath, WCHAR* filePath, int* iconIndex,
+                           WCHAR* cacheKey, BOOL* srcKnown,
+                           ULONGLONG* srcSize, ULONGLONG* srcTime) {
     WCHAR expandedPath[MAX_PATH_LEN];
-    WCHAR filePath[MAX_PATH_LEN];
-    WCHAR cacheKey[MAX_PATH_LEN];
-    int iconIndex = 0;
-    ULONGLONG srcSize = 0, srcTime = 0;
-    BOOL srcKnown;
-    HICON hIcon = NULL;
-    
-    // Callers pass an already resolved value (ProgramIcon); a plain path still
-    // gets its %ENV% variables expanded here
-    ExpandEnvStrings(iconPath, expandedPath, MAX_PATH_LEN);
-    
-    // Parse icon path and index
+    WCHAR* comma;
+
+    ExpandEnvStrings(iconPath ? iconPath : L"", expandedPath, MAX_PATH_LEN);
+
     wcscpy_s(filePath, MAX_PATH_LEN, expandedPath);
-    WCHAR* comma = wcsrchr(filePath, L',');
+    *iconIndex = 0;
+    comma = wcsrchr(filePath, L',');
     if (comma) {
         *comma = L'\0';
-        iconIndex = _wtoi(comma + 1);
+        *iconIndex = _wtoi(comma + 1);
     }
-    
+
     // Canonical key "<expanded source>,<index>" so "foo.exe" and "foo.exe,0"
     // share one cache entry
-    swprintf(cacheKey, MAX_PATH_LEN, L"%ls,%d", filePath, iconIndex);
-    srcKnown = IconPersistStat(filePath, &srcSize, &srcTime);
+    swprintf(cacheKey, MAX_PATH_LEN, L"%ls,%d", filePath, *iconIndex);
+    *srcSize = 0;
+    *srcTime = 0;
+    *srcKnown = IconPersistStat(filePath, srcSize, srcTime);
+}
+
+// The HICON behind a parsed icon value, served from the persistent icon cache
+// when possible.
+static HICON LoadIconFromParsed(const WCHAR* cacheKey, const WCHAR* filePath,
+                                int iconIndex, BOOL srcKnown,
+                                ULONGLONG srcSize, ULONGLONG srcTime) {
+    HICON hIcon = NULL;
+    double t0 = TimingBegin();
 
     // The picture behind an icon index only changes when the source file does,
     // so a hit here replaces the whole decode
     if (srcKnown && (hIcon = IconPersistGet(cacheKey, srcSize, srcTime)) != NULL) {
+        if (g_timingOn) {
+            g_timing.iconHits++;
+            TimingIconDone(cacheKey, t0);
+        }
         return hIcon;
     }
-    
+    if (!srcKnown) {
+        // Nothing exists at that path, so ExtractIconExW could only fail - and
+        // a failed extraction costs milliseconds.  Use the fallback icon right
+        // away; the configuration-mode list pays this for every missing app.
+        if (g_timingOn) {
+            g_timing.iconStatFailed++;
+            TimingMarkW("icon: source missing, using default", filePath);
+            TimingIconDone(cacheKey, t0);
+        }
+        hIcon = LoadIcon(NULL, IDI_APPLICATION);
+        return hIcon ? CopyIcon(hIcon) : NULL;
+    }
+
     // Small icon only: every caller renders it at menu / ListView row size, so
     // decoding the large icon too (which the old code immediately threw away)
     // doubled the cost of the most expensive call on the launch path.
-    if (ExtractIconExW(filePath, iconIndex, NULL, &hIcon, 1) > 0 && hIcon) {
-        if (srcKnown) IconPersistPut(cacheKey, srcSize, srcTime, hIcon);
-        return hIcon;
+    {
+        double tExtract = TimingBegin();
+        BOOL extracted = ExtractIconExW(filePath, iconIndex, NULL, &hIcon, 1) > 0 && hIcon != NULL;
+
+        if (g_timingOn) {
+            g_timing.iconExtracts++;
+            TimingSpan(tExtract, &g_timing.iconExtractMs);
+        }
+
+        if (extracted) {
+            if (srcKnown) IconPersistPut(cacheKey, srcSize, srcTime, hIcon);
+            if (g_timingOn) TimingIconDone(cacheKey, t0);
+            return hIcon;
+        }
     }
-    
+
     // Fallback: use default application icon.  LoadIcon returns a shared
     // image, so copy it - callers DestroyIcon() what they get back.
-    HICON hDefault = LoadIcon(NULL, IDI_APPLICATION);
-    return hDefault ? CopyIcon(hDefault) : NULL;
+    {
+        HICON hDefault = LoadIcon(NULL, IDI_APPLICATION);
+
+        if (g_timingOn) TimingIconDone(cacheKey, t0);
+        return hDefault ? CopyIcon(hDefault) : NULL;
+    }
+}
+
+// Load icon from path (format: "path,index")
+HICON LoadIconFromPath(const WCHAR* iconPath) {
+    WCHAR filePath[MAX_PATH_LEN];
+    WCHAR cacheKey[MAX_PATH_LEN];
+    int iconIndex = 0;
+    ULONGLONG srcSize = 0, srcTime = 0;
+    BOOL srcKnown = FALSE;
+
+    // Callers pass an already resolved value (ProgramIcon); a plain path still
+    // gets its %ENV% variables expanded here
+    ParseIconValue(iconPath, filePath, &iconIndex, cacheKey, &srcKnown, &srcSize, &srcTime);
+    return LoadIconFromParsed(cacheKey, filePath, iconIndex, srcKnown, srcSize, srcTime);
 }
 
 // Initialize ListView
@@ -2600,6 +4148,8 @@ static void AddProgramToListView(int index) {
 // not have one yet.  Posted to the main window as WM_APP_FILLICONS so that
 // the window is painted first instead of waiting for every icon.
 static void FillListViewIcons(void) {
+    double t0 = TimingBegin();
+
     if (!g_hListView || !g_hImageList) return;
 
     SendMessageW(g_hListView, WM_SETREDRAW, FALSE, 0);
@@ -2622,6 +4172,11 @@ static void FillListViewIcons(void) {
 
     SendMessageW(g_hListView, WM_SETREDRAW, TRUE, 0);
     InvalidateRect(g_hListView, NULL, FALSE);
+
+    if (g_timingOn) {
+        TimingMark("config: listview icons filled programs=%d ms=%.3f",
+                   g_programCount, TimingSpan(t0, NULL));
+    }
 }
 
 // Populate ListView with all programs
@@ -2725,6 +4280,7 @@ static void SetDialogFont(HWND hDlg, HFONT hFont) {
 // (popup menu only) never uses the UI font or the common controls, and
 // enumerating the font family costs a few milliseconds every right-click.
 static void EnsureUiInit(void) {
+    double t0 = TimingBegin();
     static BOOL controlsReady = FALSE;
     if (!controlsReady) {
         INITCOMMONCONTROLSEX icc = {0};
@@ -2748,6 +4304,8 @@ static void EnsureUiInit(void) {
             CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS,
             L"Segoe UI");
     }
+
+    if (g_timingOn) TimingMark("config: ui init (comctl32 + font) ms=%.3f", TimingSpan(t0, NULL));
 }
 
 // Convert HICON to HBITMAP for menu items
@@ -3640,6 +5198,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
 // Configuration mode
 int ConfigMode() {
+    double t0 = TimingBegin();
+
+    if (g_timingOn) TimingMark("config: begin");
     EnsureUiInit();
     LoadSettings();
     LoadPrograms();
@@ -3702,6 +5263,10 @@ int ConfigMode() {
     
     ShowWindow(hwnd, SW_SHOW);
     UpdateWindow(hwnd);
+
+    if (g_timingOn) {
+        TimingMark("config: first window painted ms=%.3f", TimingSpan(t0, NULL));
+    }
     
     // Message loop
     MSG msg;
@@ -3931,6 +5496,7 @@ void ExecuteProgram(ProgramConfig* prog, WCHAR** files, int fileCount) {
     WCHAR baseArgs[MAX_PARAM_LEN];
     WCHAR argsLine[MAX_PATH_LEN * 4];
     BOOL usesPlaceholders;
+    double t0 = TimingBegin();
     
     wcscpy_s(expandedPath, MAX_PATH_LEN, ProgramPath(prog));
     ExpandEnvStrings(prog->start, expandedStart, MAX_PATH_LEN);
@@ -4000,6 +5566,11 @@ void ExecuteProgram(ProgramConfig* prog, WCHAR** files, int fileCount) {
             MessageBoxW(NULL, errMsg, L"错误", MB_OK | MB_ICONERROR);
         }
     }
+
+    if (g_timingOn) {
+        TimingMark("execute: started, %d file(s) ms=%.3f", fileCount, TimingSpan(t0, NULL));
+        TimingMarkW("execute: program", prog->name);
+    }
 }
 
 // Icon bitmap cache for LaunchMode menu (avoids duplicate ExtractIconExW calls)
@@ -4007,6 +5578,7 @@ void ExecuteProgram(ProgramConfig* prog, WCHAR** files, int fileCount) {
 
 typedef struct {
     WCHAR path[MAX_PATH_LEN];
+    int size;
     HBITMAP hBitmap;
 } IconCacheEntry;
 
@@ -4014,19 +5586,57 @@ static IconCacheEntry g_iconCache[ICON_CACHE_SIZE];
 static int g_iconCacheCount = 0;
 
 static HBITMAP GetCachedIconBitmap(const WCHAR* iconPath, int size) {
+    WCHAR filePath[MAX_PATH_LEN];
+    WCHAR cacheKey[MAX_PATH_LEN];
+    int iconIndex = 0;
+    ULONGLONG srcSize = 0, srcTime = 0;
+    BOOL srcKnown = FALSE;
+    HICON hIcon;
+    HBITMAP hBitmap;
+    double t0 = TimingBegin();
+
     for (int i = 0; i < g_iconCacheCount; i++) {
-        if (_wcsicmp(g_iconCache[i].path, iconPath) == 0)
+        if (g_iconCache[i].size == size && _wcsicmp(g_iconCache[i].path, iconPath) == 0) {
+            if (g_timingOn) {
+                g_timing.iconBitmaps++;
+                TimingSpan(t0, &g_timing.iconBitmapMs);
+            }
             return g_iconCache[i].hBitmap;
+        }
     }
 
-    HICON hIcon = LoadIconFromPath(iconPath);
-    HBITMAP hBitmap = IconToBitmap(hIcon, size);
-    if (hIcon) DestroyIcon(hIcon);
+    ParseIconValue(iconPath, filePath, &iconIndex, cacheKey, &srcKnown, &srcSize, &srcTime);
+
+    // The rendered menu bitmap is the product, so try its cache before touching
+    // the icon cache at all: a hit means no HICON decode and no drawing.
+    hBitmap = srcKnown
+        ? MenuCacheGet(cacheKey, srcSize, srcTime, (DWORD)size, (DWORD)size)
+        : NULL;
+
+    if (!hBitmap) {
+        hIcon = LoadIconFromParsed(cacheKey, filePath, iconIndex, srcKnown, srcSize, srcTime);
+        hBitmap = IconToBitmap(hIcon, size);
+        if (hIcon) DestroyIcon(hIcon);
+        if (srcKnown && hBitmap) {
+            MenuCachePut(cacheKey, srcSize, srcTime, (DWORD)size, (DWORD)size, hBitmap);
+        }
+    }
 
     if (g_iconCacheCount < ICON_CACHE_SIZE) {
         wcscpy_s(g_iconCache[g_iconCacheCount].path, MAX_PATH_LEN, iconPath);
+        g_iconCache[g_iconCacheCount].size = size;
         g_iconCache[g_iconCacheCount].hBitmap = hBitmap;
         g_iconCacheCount++;
+    }
+
+    if (g_timingOn) {
+        double ms = TimingSpan(t0, &g_timing.iconBitmapMs);
+
+        g_timing.iconBitmaps++;
+        if (ms >= 8.0) {
+            TimingMark("icon: slow menu bitmap ms=%.3f", ms);
+            TimingMarkW("icon: menu source", iconPath);
+        }
     }
 
     return hBitmap;
@@ -4049,6 +5659,8 @@ static int g_menuIconSize = 0;
 static BOOL g_submenuFilled = FALSE;
 
 static void FillProgramsSubmenu(void) {
+    double t0 = TimingBegin();
+
     if (!g_hSubMenuAll || g_submenuFilled) return;
     g_submenuFilled = TRUE;
 
@@ -4063,6 +5675,11 @@ static void FillProgramsSubmenu(void) {
         mii.hbmpItem = GetCachedIconBitmap(ProgramIcon(&g_programs[i]), g_menuIconSize);
 
         SetMenuItemInfoW(g_hSubMenuAll, i, TRUE, &mii);
+    }
+
+    if (g_timingOn) {
+        TimingMark("launch: 'more programs' submenu filled programs=%d ms=%.3f",
+                   g_programCount, TimingSpan(t0, NULL));
     }
 }
 
@@ -4096,6 +5713,8 @@ static LRESULT CALLBACK PopupHostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
 
 // Launch mode
 void LaunchMode(int argc, WCHAR** argv) {
+    double tLaunch = TimingBegin();
+
     LoadPrograms();
     
     if (argc < 1) return;
@@ -4133,6 +5752,11 @@ void LaunchMode(int argc, WCHAR** argv) {
     if (matchCount == 0) {
         MessageBoxW(NULL, L"没有找到匹配的程序！", L"提示", MB_OK | MB_ICONINFORMATION);
         return;
+    }
+
+    if (g_timingOn) {
+        TimingMark("launch: scan done programs=%d matched=%d files=%d ms=%.3f",
+                   g_programCount, matchCount, fileCount, TimingSpan(tLaunch, NULL));
     }
     
     // Create popup menu
@@ -4216,6 +5840,12 @@ void LaunchMode(int argc, WCHAR** argv) {
     // Get cursor position
     POINT pt;
     GetCursorPos(&pt);
+
+    if (g_timingOn) {
+        TimingMark("launch: menu built items=%d incl icons ms=%.3f",
+                   matchCount, TimingNowMs() - tLaunch);
+        TimingMark("launch: popup about to show");
+    }
     
     // Create a real, activatable top-level window as the menu owner.  A
     // WS_EX_NOACTIVATE owner cannot reliably become foreground, which leaves
@@ -4237,12 +5867,15 @@ void LaunchMode(int argc, WCHAR** argv) {
         // A popup menu owner must be the foreground window so Windows will
         // cancel menu tracking when the user switches to another application.
         SetForegroundWindow(hHost);
+        if (g_timingOn) TimingMark("launch: menu on screen (TrackPopupMenuEx entered)");
         selected = TrackPopupMenuEx(hMenu, TPM_RETURNCMD | TPM_LEFTBUTTON,
             pt.x, pt.y, hHost, NULL);
         PostMessageW(hHost, WM_NULL, 0, 0);
         DestroyWindow(hHost);
     }
     UnregisterClassW(L"F4MenuPopupHost", g_hInst);
+
+    if (g_timingOn) TimingMark("launch: popup closed, selected=%d", selected);
     
     // Destroy the menu first: it still references the cached bitmaps, so they
     // may only be deleted once nothing can paint with them any more.
@@ -4340,6 +5973,36 @@ void LaunchMode(int argc, WCHAR** argv) {
 
 // Entry point
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLine, int nCmdShow) {
+    TimingInit();
+    TimingMark("start");
+
+    // Developer diagnostic: "F4Menu.exe /timing-selftest" writes one block to
+    // the timing log and exits without opening any window.  It proves that this
+    // binary carries the instrumentation and that the log file can be written.
+    if (wcsstr(GetCommandLineW(), L"/timing-selftest")) {
+        if (g_timingOn) {
+            WCHAR msg[MAX_PATH * 3];
+            WCHAR exe[MAX_PATH];
+
+            GetModuleFileNameW(NULL, exe, MAX_PATH);
+            TimingMarkW("selftest: exe", exe);
+            TimingMark("selftest: instrumentation is present");
+            TimingClose();
+            swprintf(msg, MAX_PATH * 3,
+                L"Timing log written to:\n%ls\n\n"
+                L"Run again without /timing-selftest to take measurements.",
+                g_timingLogPath);
+            MessageBoxW(NULL, msg, L"F4Menu timing selftest", MB_OK | MB_ICONINFORMATION);
+        } else if (!g_timingRequested) {
+            MessageBoxW(NULL,
+                L"/timing-selftest needs the timing switch:\n\n"
+                L"    set F4MENU_TIMING=1\n\n"
+                L"or run run-timing.bat, which sets it for you.",
+                L"F4Menu timing selftest", MB_OK | MB_ICONINFORMATION);
+        }
+        return 0;
+    }
+
     g_hInst = hInstance;
     
     // Enable DPI awareness (Vista+)
@@ -4360,15 +6023,20 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLi
             ReleaseDC(NULL, hScreenDC);
         }
     }
+
+    TimingMark("dpi aware, dpi=%d", g_dpi);
     
     // UI font and common controls are created on demand by EnsureUiInit():
     // the launch path never draws text with the UI font and never creates a
     // ListView, so enumerating the font and initializing comctl32 here would
     // only slow down every right-click.
     
-    // Parse command line
-    int argc;
-    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    // Parse command line.  The CRT already produced __wargv, and using it
+    // avoids calling CommandLineToArgvW, whose shell32 import would load that
+    // DLL (plus shcore/combase/Windows.Storage) before the menu is shown.
+    int argc = __argc;
+    WCHAR** argv = __wargv;
+    if (!argv) argc = 0;
     
     // Scan for /ini parameter and collect file arguments
     WCHAR* fileArgs[256];
@@ -4382,17 +6050,32 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLi
         }
     }
     
+    if (g_timingOn) {
+        TimingMark("args: files=%d", fileArgCount);
+        TimingMarkW("ini: requested", g_customIniPath[0] ? g_customIniPath : L"(next to the exe)");
+    }
+
     if (fileArgCount == 0) {
         // Configuration mode
         int result = ConfigMode();
-        LocalFree(argv);
+        TimingMark("exit config mode");
         IconPersistSave();
+        MenuCacheSave();
+        PathCacheSave();
+        SubstCacheSave();
+        TimingMark("side caches written");
+        TimingClose();
         return result;
     } else {
         // Launch mode
         LaunchMode(fileArgCount, fileArgs);
-        LocalFree(argv);
+        TimingMark("exit launch mode");
         IconPersistSave();
+        MenuCacheSave();
+        PathCacheSave();
+        SubstCacheSave();
+        TimingMark("side caches written");
+        TimingClose();
         return 0;
     }
 }

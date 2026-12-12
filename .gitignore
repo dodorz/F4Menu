@@ -12,3 +12,5 @@
 *.lib
 obj/
 F4Menu/
+*.cache
+*.cache.tmp

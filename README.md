@@ -128,6 +128,58 @@ build.bat Win32            &rem Win32
 build.bat x64 clean        &rem 清理
 ```
 
+### 启动耗时埋点
+
+`build-timing.bat` 构建同一个发布版本（`build-timing.bat [x64|Win32|ARM64] [clean]`；
+找不到 MSBuild 时退回 Developer 命令行里的 `cl` 直接编译），
+埋点只在运行时设置 `F4MENU_TIMING=1` 后生效，平时不影响启动速度：
+
+```bat
+set F4MENU_TIMING=1
+F4Menu.exe "C:\path\to\file.jpg"    &rem 启动模式
+F4Menu.exe                           &rem 配置模式
+```
+
+也可以直接用 `run-timing.bat` 自动设好环境变量（参数原样传给 F4Menu）：
+
+```bat
+run-timing.bat                           &rem 配置模式
+run-timing.bat "C:\path\to\file.jpg"    &rem 启动模式
+```
+
+每次运行向 `%USERPROFILE%\Sync\Temp\F4Menu-timing.log` 追加一段记录
+（可用 `F4MENU_TIMING_FILE` 改路径），每行是「累计毫秒 距上一行毫秒 阶段」，
+末尾的 `summary` 汇总文件探测、PATH 搜索、`$(...)` 命令和图标各阶段的数量与耗时。
+对比不同运行前先删掉这个日志；想测冷启动再删掉
+`%LOCALAPPDATA%\F4Menu\F4Menu.icons.cache`（用 `/ini` 时缓存在 INI 旁边）。
+
+`Sync\Temp` 不可写（或文件被同步工具锁住）时会依次退回
+`%LOCALAPPDATA%\F4Menu\F4Menu-timing.log` 和 exe 旁边的 `F4Menu-timing.log`，
+全都写不了会弹框提示而不是默默失败。验证二进制里有没有埋点、能不能写文件：
+
+```bat
+set F4MENU_TIMING=1
+F4Menu.exe /timing-selftest
+```
+
+它会写一段记录、弹框告诉你日志的实际路径，然后直接退出（不显示任何界面）。
+
+## 缓存文件
+
+程序目录只读也没关系：没有用 `/ini` 时缓存放在 `%LOCALAPPDATA%\F4Menu\`，
+用了 `/ini` 时放在 INI 旁边（`foo.ini` → `foo.<后缀>`）。
+
+| 文件 | 内容 |
+|------|------|
+| `F4Menu.icons.cache` | 解码后的图标位图（HICON），配置模式和首次启动用 |
+| `F4Menu.menu.cache` | 已经画好的菜单尺寸位图（按图标源 + 菜单尺寸），右键热启动直接读它，不再解码/绘制 |
+| `F4Menu.paths.cache` | 已解析的命令/图标路径，键是 `%ENV%` 展开后的原文；PATH/PATHEXT 变化时整份失效 |
+| `F4Menu.subst.cache` | `$(...)` 的输出，TTL 由 `F4MENU_SUBST_TTL_MIN` 控制（分钟，默认 60，0=不缓存） |
+
+删除这些文件即可强制重新生成。路径缓存对“解析到的文件当时存在”的条目信任 12 小时，
+对“没解析到”的条目只信任 10 分钟（装了新程序后很快能看到）；期间如果程序被删除，
+菜单项本身仍会因为 `PathExists` 检查而变灰。
+
 ## 项目结构
 
 ```
@@ -138,6 +190,8 @@ F4Menu/
 ├── version.h         # 版本号（发布时由 CI 按 tag 覆盖，本地构建用它）
 ├── build.ps1         # PowerShell 构建脚本
 ├── build.bat         # 批处理构建包装
+├── build-timing.bat  # 构建带启动耗时埋点的版本
+├── run-timing.bat    # 带着埋点开关运行（自动设置 F4MENU_TIMING）
 └── F4Menu.ini        # 运行时配置（界面里管理，也可直接编辑）
 ```
 
