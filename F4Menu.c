@@ -4186,6 +4186,10 @@ void PopulateListView() {
     if (!g_hListView) return;
     HWND hwnd = GetParent(g_hListView);
 
+    // Remember the first visible row so a refresh (edit dialog OK, delete) keeps
+    // the list scrolled where the user left it instead of jumping back to the top
+    int topIndex = ListView_GetTopIndex(g_hListView);
+
     // Rows first, without their icons: inserting all of them with the redraw
     // turned off and filling the images afterwards keeps the window from
     // stalling on one icon extraction per configured program.
@@ -4199,6 +4203,21 @@ void PopulateListView() {
     
     for (int i = 0; i < g_programCount; i++) {
         AddProgramToListView(i);
+    }
+
+    // Back to the old scroll position: bring the row into view, then scroll by
+    // the pixel gap between that row and the one now at the top (using two item
+    // rects cancels out the header height, so the delta is row distance only)
+    if (topIndex > 0 && topIndex < g_programCount) {
+        ListView_EnsureVisible(g_hListView, topIndex, FALSE);
+        int curTop = ListView_GetTopIndex(g_hListView);
+        if (curTop != topIndex) {
+            RECT rcCur, rcTarget;
+            if (ListView_GetItemRect(g_hListView, curTop, &rcCur, LVIR_BOUNDS) &&
+                ListView_GetItemRect(g_hListView, topIndex, &rcTarget, LVIR_BOUNDS)) {
+                SendMessageW(g_hListView, LVM_SCROLL, 0, rcTarget.top - rcCur.top);
+            }
+        }
     }
 
     SendMessageW(g_hListView, WM_SETREDRAW, TRUE, 0);
