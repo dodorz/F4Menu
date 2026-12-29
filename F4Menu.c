@@ -24,6 +24,7 @@
 #include <stdlib.h>
 #include <stdarg.h>
 #include <wchar.h>
+#include <wctype.h>
 
 // CRT-parsed command line (wide), see wWinMain
 extern int __argc;
@@ -470,6 +471,7 @@ void InitListView(HWND hwnd);
 void PopulateListView();
 void UpdateListViewRow(int row);
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
+LRESULT CALLBACK EditBoxSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, UINT_PTR subclassId, DWORD_PTR refData);
 LRESULT CALLBACK EditDialogSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, UINT_PTR subclassId, DWORD_PTR refData);
 void ShowEditDialog(HWND parent, int index);
 void DeleteSelectedPrograms(HWND hwnd);
@@ -4405,6 +4407,336 @@ static void ExtractAndShowIcons(HWND hDlg, const WCHAR* filePath) {
     }
 }
 
+// A "word" character for the word-wise editing keys (Ctrl+Backspace, ...)
+static BOOL IsWordChar(WCHAR c) {
+    return iswalnum(c) || c == L'_';
+}
+
+// ---- readline-style keys in the dialog's EDIT fields -------------------------
+
+static BOOL g_keySynthetic = FALSE;      // key sent to the control by us, not by the user
+static BOOL g_altKeyHandled = FALSE;     // swallow the WM_SYSCHAR / WM_SYSKEYUP that follow
+static HWND g_ctrlALastHwnd = NULL;      // Ctrl+A twice: select all, then line start
+static DWORD g_ctrlALastTick = 0;
+static BOOL g_ctrlASelectAll = FALSE;
+
+static WCHAR* g_killBuf = NULL;          // text removed by Ctrl+K/U/W, Alt+D / Ctrl+Backspace
+static int g_killLen = 0;
+
+// Remember killed text so Ctrl+Y can put it back at the caret
+static void KillStore(const WCHAR* text, int len) {
+    if (len <= 0) return;
+    WCHAR* buf = (WCHAR*)HeapAlloc(GetProcessHeap(), 0, ((size_t)len + 1) * sizeof(WCHAR));
+    if (!buf) return;
+    wmemcpy(buf, text, (size_t)len);
+    buf[len] = L'\0';
+    if (g_killBuf) HeapFree(GetProcessHeap(), 0, g_killBuf);
+    g_killBuf = buf;
+    g_killLen = len;
+}
+
+// Whole control text into a heap buffer (caller frees); NULL when empty
+static WCHAR* EditGetText(HWND hwnd, int* outLen) {
+    int len = GetWindowTextLengthW(hwnd);
+    if (len <= 0) {
+        if (outLen) *outLen = 0;
+        return NULL;
+    }
+    WCHAR* text = (WCHAR*)HeapAlloc(GetProcessHeap(), 0, ((size_t)len + 1) * sizeof(WCHAR));
+    if (!text) {
+        if (outLen) *outLen = 0;
+        return NULL;
+    }
+    int got = GetWindowTextW(hwnd, text, len + 1);
+    if (outLen) *outLen = got > 0 ? got : 0;
+    return text;
+}
+
+static void EditGetSel(HWND hwnd, int* start, int* end) {
+    DWORD s = 0, e = 0;
+    SendMessageW(hwnd, EM_GETSEL, (WPARAM)&s, (LPARAM)&e);
+    *start = (int)s;
+    *end = (int)e;
+}
+
+static void EditSetCaret(HWND hwnd, int pos) {
+    SendMessageW(hwnd, EM_SETSEL, (WPARAM)pos, (LPARAM)pos);
+}
+
+// Char range of the line the caret is on; a single-line control is one line
+static void EditLineBounds(HWND hwnd, int pos, int* lineStart, int* lineEnd) {
+    if (!(GetWindowLongW(hwnd, GWL_STYLE) & ES_MULTILINE)) {
+        *lineStart = 0;
+        *lineEnd = GetWindowTextLengthW(hwnd);
+        return;
+    }
+    int line = (int)SendMessageW(hwnd, EM_LINEFROMCHAR, (WPARAM)pos, 0);
+    int start = (int)SendMessageW(hwnd, EM_LINEINDEX, (WPARAM)line, 0);
+    if (start < 0) start = 0;
+    int len = (int)SendMessageW(hwnd, EM_LINELENGTH, (WPARAM)start, 0);
+    *lineStart = start;
+    *lineEnd = start + (len > 0 ? len : 0);
+}
+
+// Motion boundaries: skip non-word chars, then the run of word chars
+static int WordLeftPos(const WCHAR* text, int pos) {
+    int i = pos;
+    while (i > 0 && !IsWordChar(text[i - 1])) i--;
+    while (i > 0 && IsWordChar(text[i - 1])) i--;
+    return i;
+}
+
+static int WordRightPos(const WCHAR* text, int len, int pos) {
+    int i = pos;
+    while (i < len && !IsWordChar(text[i])) i++;
+    while (i < len && IsWordChar(text[i])) i++;
+    return i;
+}
+
+// Kill boundaries: skip whitespace, then the run of word chars or the run of
+// punctuation (readline's backward-kill-word / kill-word)
+static int KillLeftPos(const WCHAR* text, int pos) {
+    int i = pos;
+    while (i > 0 && iswspace(text[i - 1])) i--;
+    if (i == 0) return 0;
+    if (IsWordChar(text[i - 1])) {
+        while (i > 0 && IsWordChar(text[i - 1])) i--;
+    } else {
+        while (i > 0 && !iswspace(text[i - 1]) && !IsWordChar(text[i - 1])) i--;
+    }
+    return i;
+}
+
+static int KillRightPos(const WCHAR* text, int len, int pos) {
+    int i = pos;
+    while (i < len && iswspace(text[i])) i++;
+    if (i >= len) return len;
+    if (IsWordChar(text[i])) {
+        while (i < len && IsWordChar(text[i])) i++;
+    } else {
+        while (i < len && !iswspace(text[i]) && !IsWordChar(text[i])) i++;
+    }
+    return i;
+}
+
+// Kill [from, to): store the text for Ctrl+Y and remove it from the control
+static void EditKillRange(HWND hwnd, int from, int to) {
+    int textLen = 0;
+    WCHAR* text = EditGetText(hwnd, &textLen);
+    if (text) {
+        if (from < 0) from = 0;
+        if (to > textLen) to = textLen;
+        if (from < to) KillStore(text + from, to - from);
+        HeapFree(GetProcessHeap(), 0, text);
+    }
+    if (from < to) {
+        SendMessageW(hwnd, EM_SETSEL, (WPARAM)from, (LPARAM)to);
+        SendMessageW(hwnd, WM_CLEAR, 0, 0);
+    }
+}
+
+// Ctrl+Backspace / Ctrl+W / Alt+Backspace: kill the word before the caret
+static void EditKillWordBeforeCaret(HWND hwnd) {
+    int selStart = 0, selEnd = 0, textLen = 0;
+    EditGetSel(hwnd, &selStart, &selEnd);
+    if (selStart != selEnd) {
+        EditKillRange(hwnd, selStart, selEnd);
+        return;
+    }
+    WCHAR* text = EditGetText(hwnd, &textLen);
+    int from = selEnd;
+    if (text) {
+        from = KillLeftPos(text, selEnd);
+        HeapFree(GetProcessHeap(), 0, text);
+    }
+    EditKillRange(hwnd, from, selEnd);
+}
+
+// Alt+D: kill the word after the caret
+static void EditKillWordAfterCaret(HWND hwnd) {
+    int selStart = 0, selEnd = 0, textLen = 0;
+    EditGetSel(hwnd, &selStart, &selEnd);
+    if (selStart != selEnd) {
+        EditKillRange(hwnd, selStart, selEnd);
+        return;
+    }
+    WCHAR* text = EditGetText(hwnd, &textLen);
+    int to = selEnd;
+    if (text) {
+        to = KillRightPos(text, textLen, selEnd);
+        HeapFree(GetProcessHeap(), 0, text);
+    }
+    EditKillRange(hwnd, selEnd, to);
+}
+
+// Alt+B / Alt+F / Ctrl+Left / Ctrl+Right: move by word
+static void EditMoveWord(HWND hwnd, BOOL forward) {
+    int selStart = 0, selEnd = 0, textLen = 0;
+    EditGetSel(hwnd, &selStart, &selEnd);
+    WCHAR* text = EditGetText(hwnd, &textLen);
+    int pos = forward ? selEnd : (selStart != selEnd ? selStart : selEnd);
+    if (text) {
+        pos = forward ? WordRightPos(text, textLen, pos) : WordLeftPos(text, pos);
+        HeapFree(GetProcessHeap(), 0, text);
+    }
+    EditSetCaret(hwnd, pos);
+}
+
+// Ctrl+T: swap the two chars around the caret (at the end of the text: the last two)
+static void EditTransposeChars(HWND hwnd) {
+    int selStart = 0, selEnd = 0, textLen = 0;
+    EditGetSel(hwnd, &selStart, &selEnd);
+    WCHAR* text = EditGetText(hwnd, &textLen);
+    if (!text) return;
+
+    int i, j;
+    if (selEnd >= textLen) { i = textLen - 2; j = textLen - 1; }
+    else { i = selEnd - 1; j = selEnd; }
+
+    // Never swap across a line break or inside a surrogate pair
+    if (i >= 0 && j < textLen && i < j) {
+        WCHAR a = text[i], b = text[j];
+        BOOL ok = a != L'\r' && a != L'\n' && b != L'\r' && b != L'\n' &&
+                  !(a >= 0xD800 && a <= 0xDFFF) && !(b >= 0xD800 && b <= 0xDFFF);
+        if (ok) {
+            WCHAR pair[3] = { b, a, L'\0' };
+            SendMessageW(hwnd, EM_SETSEL, (WPARAM)i, (LPARAM)(j + 1));
+            SendMessageW(hwnd, EM_REPLACESEL, TRUE, (LPARAM)pair);
+            EditSetCaret(hwnd, j + 1);
+        }
+    }
+    HeapFree(GetProcessHeap(), 0, text);
+}
+
+// Ctrl+H / Ctrl+D: let the control itself do the Backspace / Delete (it also
+// handles a selection and the \r\n pair at a line end)
+static void EditSendKey(HWND hwnd, WPARAM vk) {
+    g_keySynthetic = TRUE;
+    SendMessageW(hwnd, WM_KEYDOWN, vk, 0);
+    SendMessageW(hwnd, WM_KEYUP, vk, 0);
+    g_keySynthetic = FALSE;
+}
+
+// Key dispatch; TRUE when the key is consumed and must not reach the control
+static BOOL EditBoxHandleKey(HWND hwnd, WPARAM vk, BOOL ctrl, BOOL alt, BOOL shift) {
+    int selStart = 0, selEnd = 0;
+    int lineStart = 0, lineEnd = 0;
+
+    if (ctrl && !alt) {
+        switch (vk) {
+            case 'A': {   // select all; pressed twice quickly: jump to the line start
+                DWORD now = GetTickCount();
+                if (g_ctrlASelectAll && g_ctrlALastHwnd == hwnd &&
+                    now - g_ctrlALastTick <= (DWORD)GetDoubleClickTime()) {
+                    EditGetSel(hwnd, &selStart, &selEnd);
+                    EditLineBounds(hwnd, selStart, &lineStart, &lineEnd);
+                    EditSetCaret(hwnd, lineStart);
+                    g_ctrlASelectAll = FALSE;
+                } else {
+                    SendMessageW(hwnd, EM_SETSEL, 0, -1);
+                    g_ctrlASelectAll = TRUE;
+                    g_ctrlALastHwnd = hwnd;
+                    g_ctrlALastTick = now;
+                }
+                return TRUE;
+            }
+            case 'E': {   // end of line
+                EditGetSel(hwnd, &selStart, &selEnd);
+                EditLineBounds(hwnd, selEnd, &lineStart, &lineEnd);
+                EditSetCaret(hwnd, lineEnd);
+                return TRUE;
+            }
+            case 'K': {   // kill to the end of the line
+                EditGetSel(hwnd, &selStart, &selEnd);
+                EditLineBounds(hwnd, selEnd, &lineStart, &lineEnd);
+                EditKillRange(hwnd, selStart, lineEnd);
+                return TRUE;
+            }
+            case 'U': {   // kill to the start of the line
+                EditGetSel(hwnd, &selStart, &selEnd);
+                EditLineBounds(hwnd, selStart, &lineStart, &lineEnd);
+                EditKillRange(hwnd, lineStart, selEnd);
+                return TRUE;
+            }
+            case 'W':      // kill the word before the caret
+            case VK_BACK:  // Ctrl+Backspace, same as Ctrl+W
+                EditKillWordBeforeCaret(hwnd);
+                return TRUE;
+            case 'Y':      // put the last killed text back at the caret
+                if (g_killLen > 0 && g_killBuf)
+                    SendMessageW(hwnd, EM_REPLACESEL, TRUE, (LPARAM)g_killBuf);
+                return TRUE;
+            case 'T':
+                EditTransposeChars(hwnd);
+                return TRUE;
+            case 'H':
+                EditSendKey(hwnd, VK_BACK);
+                return TRUE;
+            case 'D':
+                EditSendKey(hwnd, VK_DELETE);
+                return TRUE;
+            case VK_LEFT:
+                if (shift) return FALSE;   // Shift+Ctrl+Left keeps the native word selection
+                EditMoveWord(hwnd, FALSE);
+                return TRUE;
+            case VK_RIGHT:
+                if (shift) return FALSE;   // Shift+Ctrl+Right keeps the native word selection
+                EditMoveWord(hwnd, TRUE);
+                return TRUE;
+        }
+    } else if (alt && !ctrl) {
+        switch (vk) {
+            case 'B':
+                EditMoveWord(hwnd, FALSE);
+                return TRUE;
+            case 'F':
+                EditMoveWord(hwnd, TRUE);
+                return TRUE;
+            case 'D':
+                EditKillWordAfterCaret(hwnd);
+                return TRUE;
+            case VK_BACK:
+                EditKillWordBeforeCaret(hwnd);
+                return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+// Subclass for the EDIT fields of the edit dialog: the readline-style keys above
+// plus Ctrl+A, which a plain EDIT control does not implement either.  The
+// WM_CHAR bytes TranslateMessage derives from them (0x01, 0x7F) are dropped,
+// otherwise the control beeps.
+LRESULT CALLBACK EditBoxSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, UINT_PTR subclassId, DWORD_PTR refData) {
+    if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) {
+        if (!g_keySynthetic) {
+            BOOL ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+            BOOL alt  = (GetKeyState(VK_MENU) & 0x8000) != 0;
+            BOOL shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+            if (EditBoxHandleKey(hwnd, wParam, ctrl, alt, shift)) {
+                if (msg == WM_SYSKEYDOWN) g_altKeyHandled = TRUE;
+                return 0;
+            }
+            // any other key ends the Ctrl+A double-press sequence
+            g_ctrlASelectAll = FALSE;
+        }
+    } else if (msg == WM_CHAR) {
+        if (wParam == 0x01 || wParam == 0x7F) return 0;
+        g_ctrlASelectAll = FALSE;
+    } else if (msg == WM_SYSCHAR || msg == WM_SYSKEYUP) {
+        // Alt+letter was handled here: swallow the leftovers so DefWindowProc
+        // does not beep (WM_SYSCHAR) or open the window menu (VK_MENU keyup)
+        if (g_altKeyHandled) {
+            if (msg == WM_SYSKEYUP && wParam == VK_MENU) g_altKeyHandled = FALSE;
+            return 0;
+        }
+    } else if (msg == WM_LBUTTONDOWN) {
+        g_ctrlASelectAll = FALSE;
+    }
+
+    return DefSubclassProc(hwnd, msg, wParam, lParam);
+}
+
 // Edit dialog subclass procedure
 LRESULT CALLBACK EditDialogSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, UINT_PTR subclassId, DWORD_PTR refData) {
     switch (msg) {
@@ -4726,6 +5058,17 @@ void ShowEditDialog(HWND parent, int index) {
         lx + labelWidth + editWidth - DPI_SCALE(80), btnRowY, DPI_SCALE(70), btnH, hwnd, (HMENU)IDD_BTN_CANCEL, g_hInst, NULL);
     
     SetDialogFont(hwnd, g_hFont);
+
+    // Every EDIT field gets Ctrl+A (see EditBoxSubclassProc)
+    {
+        static const int editIds[] = {
+            IDD_EDIT_NAME, IDD_EDIT_PATH, IDD_EDIT_START, IDD_EDIT_ICON_FILE, IDD_EDIT_TYPE
+        };
+        for (int i = 0; i < (int)(sizeof(editIds) / sizeof(editIds[0])); i++) {
+            HWND hEdit = GetDlgItem(hwnd, editIds[i]);
+            if (hEdit) SetWindowSubclass(hEdit, EditBoxSubclassProc, 1, 0);
+        }
+    }
     
     SetWindowSubclass(hwnd, EditDialogSubclassProc, 0, 0);
     
