@@ -97,6 +97,8 @@ extern wchar_t** __wargv;
 
 // Fill the ListView icons after the main window has been painted
 #define WM_APP_FILLICONS (WM_APP + 1)
+// One extracted icon from the icon worker: lParam = IconReady*
+#define WM_APP_ICON_READY (WM_APP + 2)
 
 // Program configuration structure.
 // A program is one section of the config file: the section header is its display
@@ -187,11 +189,17 @@ WCHAR g_datPath[MAX_PATH] = {0};
 // ---------------------------------------------------------------------------
 static BOOL g_timingOn = FALSE;
 static BOOL g_timingRequested = FALSE;
+// Set while the config-mode icon worker is being stopped: the $(...) command
+// wait loop aborts on it, so closing the window does not wait for a command
+static volatile LONG g_iconFillCancel = 0;
 static LARGE_INTEGER g_timingFreq;
 static LARGE_INTEGER g_timingStart;
 static double g_timingLastMs = 0.0;
 static HANDLE g_timingFile = INVALID_HANDLE_VALUE;
 static WCHAR g_timingLogPath[MAX_PATH];
+// The config-mode icon worker logs too, so lines are serialised
+static CRITICAL_SECTION g_timingLock;
+static BOOL g_timingLockReady = FALSE;
 
 typedef struct {
     int resolveCalls;        // ResolveProgramPaths runs
@@ -260,12 +268,16 @@ static void TimingWriteRaw(const char* text, int len) {
 
 static void TimingLine(const char* body) {
     char line[600];
-    double now = TimingNowMs();
-    double delta = now - g_timingLastMs;
+    double now;
+    double delta;
 
+    if (g_timingLockReady) EnterCriticalSection(&g_timingLock);
+    now = TimingNowMs();
+    delta = now - g_timingLastMs;
     g_timingLastMs = now;
     _snprintf_s(line, sizeof line, _TRUNCATE, "%8.3f %8.3f  %s\n", now, delta, body);
     TimingWriteRaw(line, (int)strlen(line));
+    if (g_timingLockReady) LeaveCriticalSection(&g_timingLock);
 }
 
 // One phase mark: TimingMark("icons: loaded=%d", n)
@@ -333,6 +345,10 @@ void TimingInit(void) {
 
     g_timingRequested = TRUE;
     g_timingOn = TRUE;
+    if (!g_timingLockReady) {
+        InitializeCriticalSection(&g_timingLock);
+        g_timingLockReady = TRUE;
+    }
     g_timingLogPath[0] = L'\0';
     QueryPerformanceFrequency(&g_timingFreq);
     QueryPerformanceCounter(&g_timingStart);
@@ -783,7 +799,7 @@ static void DecodeCommandOutput(const BYTE* bytes, DWORD len, WCHAR* out, DWORD 
 }
 
 // Run "command" through cmd.exe with a hidden window and capture its stdout.
-static BOOL RunCommandCaptureOutput(const WCHAR* command, WCHAR* out, DWORD outChars, BOOL* timedOut) {
+static BOOL RunCommandCaptureOutput(const WCHAR* command, WCHAR* out, DWORD outChars, int* why) {
     WCHAR comspec[MAX_PATH] = L"cmd.exe";
     WCHAR cmdLine[MAX_PATH_LEN * 2];
     DWORD comspecLen;
@@ -800,16 +816,22 @@ static BOOL RunCommandCaptureOutput(const WCHAR* command, WCHAR* out, DWORD outC
     BOOL started;
 
     out[0] = L'\0';
-    if (timedOut) *timedOut = FALSE;
+    if (why) *why = 0;
     if (!command || !*command) return TRUE;
 
     comspecLen = GetEnvironmentVariableW(L"ComSpec", comspec, MAX_PATH);
     if (comspecLen == 0 || comspecLen >= MAX_PATH) wcscpy_s(comspec, MAX_PATH, L"cmd.exe");
 
-    if (wcslen(comspec) + wcslen(command) + 32 >= MAX_PATH_LEN * 2) return FALSE;
+    if (wcslen(comspec) + wcslen(command) + 32 >= MAX_PATH_LEN * 2) {
+        if (why) *why = 3;
+        return FALSE;
+    }
     swprintf(cmdLine, MAX_PATH_LEN * 2, L"\"%s\" /d /s /c \"%s\"", comspec, command);
 
-    if (!CreatePipe(&hReadPipe, &hWritePipe, &sa, 0)) return FALSE;
+    if (!CreatePipe(&hReadPipe, &hWritePipe, &sa, 0)) {
+        if (why) *why = 3;
+        return FALSE;
+    }
     SetHandleInformation(hReadPipe, HANDLE_FLAG_INHERIT, 0);
 
     hNul = CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE,
@@ -829,6 +851,7 @@ static BOOL RunCommandCaptureOutput(const WCHAR* command, WCHAR* out, DWORD outC
     CloseHandle(hWritePipe);
     if (hNul != INVALID_HANDLE_VALUE) CloseHandle(hNul);
     if (!started) {
+        if (why) *why = 3;
         CloseHandle(hReadPipe);
         return FALSE;
     }
@@ -844,7 +867,15 @@ static BOOL RunCommandCaptureOutput(const WCHAR* command, WCHAR* out, DWORD outC
         // progress must not be able to extend its own deadline forever
         if (GetTickCount() - startTick > RESOLVE_TIMEOUT_MS) {
             TerminateProcess(pi.hProcess, 1);
-            if (timedOut) *timedOut = TRUE;
+            if (why) *why = 1;
+            break;
+        }
+
+        // The config window is closing or refreshing: stop waiting at once, and
+        // report a failure so the partial output is not cached either
+        if (g_iconFillCancel) {
+            TerminateProcess(pi.hProcess, 1);
+            if (why) *why = 2;
             break;
         }
 
@@ -880,7 +911,7 @@ static BOOL RunCommandCaptureOutput(const WCHAR* command, WCHAR* out, DWORD outC
     CloseHandle(pi.hProcess);
     CloseHandle(hReadPipe);
 
-    if (timedOut && *timedOut) {
+    if (why && *why) {
         // The partial output of a killed command is not an answer: reporting it
         // as one would turn e.g. a progress line into the resolved value
         out[0] = L'\0';
@@ -898,7 +929,7 @@ static BOOL RunCommandCaptureOutput(const WCHAR* command, WCHAR* out, DWORD outC
 // the next run tries again instead of serving the failure for the whole TTL.
 static BOOL CaptureSubstitution(const WCHAR* command, WCHAR* out, DWORD outChars) {
     double t0 = TimingBegin();
-    BOOL timedOut = FALSE;
+    int why = 0;
 
     out[0] = L'\0';
 
@@ -920,11 +951,11 @@ static BOOL CaptureSubstitution(const WCHAR* command, WCHAR* out, DWORD outChars
         return TRUE;
     }
 
-    if (!RunCommandCaptureOutput(command, out, outChars, &timedOut)) {
+    if (!RunCommandCaptureOutput(command, out, outChars, &why)) {
         out[0] = L'\0';
         if (g_timingOn) {
             TimingMark("subst: command %s, left unresolved",
-                       timedOut ? "timed out" : "could not be started");
+                       why == 2 ? "cancelled" : (why == 3 ? "could not be started" : "timed out"));
             TimingMarkW("subst: command", command);
             TimingSpan(t0, NULL);
         }
@@ -4221,38 +4252,169 @@ static void AddProgramToListView(int index) {
     UpdateListViewRow(index);
 }
 
-// Second pass of AddProgramToListView: extract the icons of the rows that do
-// not have one yet.  Posted to the main window as WM_APP_FILLICONS so that
-// the window is painted first instead of waiting for every icon.
-static void FillListViewIcons(void) {
+// One extracted icon from the icon worker
+ typedef struct {
+    int generation;
+    int index;
+    HICON hIcon;
+} IconReady;
+
+typedef struct {
+    HWND hwnd;
+    int generation;
+    int count;
+    int* index;              // ListView row of each snapshot entry
+    ProgramConfig* progs;    // snapshot: the worker never touches g_programs
+} IconFillJob;
+
+static int g_iconGeneration = 0;          // bumped on every repopulate; stale results are dropped
+static HANDLE g_iconFillThread = NULL;
+static IconFillJob* g_iconFillJob = NULL;
+
+// Put an extracted icon on row 'index' (the caller keeps ownership of hIcon)
+static void ApplyRowIcon(int index, HICON hIcon) {
+    int imageIndex;
+    LVITEMW item = {0};
+    RECT rc;
+
+    if (!g_hListView || !g_hImageList || !hIcon) return;
+    if (index < 0 || index >= g_programCount) return;
+    if (g_rowImage[index] >= 0) return;          // already filled
+
+    imageIndex = ImageList_AddIcon(g_hImageList, hIcon);
+    if (imageIndex < 0) return;
+    g_rowImage[index] = imageIndex;
+
+    item.mask = LVIF_IMAGE;
+    item.iItem = index;
+    item.iImage = imageIndex;
+    SendMessageW(g_hListView, LVM_SETITEMW, 0, (LPARAM)&item);
+
+    // repaint just this row instead of the whole list
+    if (ListView_GetItemRect(g_hListView, index, &rc, LVIR_BOUNDS)) {
+        InvalidateRect(g_hListView, &rc, FALSE);
+    }
+}
+
+// Resolve and extract the icons of the snapshot, posting one WM_APP_ICON_READY
+// per row.  Runs off the UI thread: resolving an icon can execute a $(...)
+// command ("scoopx binpath X" takes ~11 s), which used to freeze the config
+// window until every program had been handled.
+static DWORD WINAPI IconFillThreadProc(LPVOID param) {
+    IconFillJob* job = (IconFillJob*)param;
     double t0 = TimingBegin();
+
+    for (int i = 0; i < job->count; i++) {
+        IconReady* ready;
+        HICON hIcon;
+
+        if (g_iconFillCancel) break;
+
+        hIcon = LoadIconFromPath(ProgramIcon(&job->progs[i]));
+        if (g_iconFillCancel) {
+            if (hIcon) DestroyIcon(hIcon);
+            break;
+        }
+
+        ready = (IconReady*)HeapAlloc(GetProcessHeap(), 0, sizeof(IconReady));
+        if (!ready) {
+            if (hIcon) DestroyIcon(hIcon);
+            continue;
+        }
+        ready->generation = job->generation;
+        ready->index = job->index[i];
+        ready->hIcon = hIcon;
+
+        if (!PostMessageW(job->hwnd, WM_APP_ICON_READY, 0, (LPARAM)ready)) {
+            if (hIcon) DestroyIcon(hIcon);
+            HeapFree(GetProcessHeap(), 0, ready);
+        }
+    }
+
+    if (g_timingOn) {
+        TimingMark("config: icon worker done rows=%d ms=%.3f", job->count, TimingSpan(t0, NULL));
+    }
+    return 0;
+}
+
+// Stop the icon worker (if any) and release its snapshot.  The command wait
+// loop aborts on g_iconFillCancel, so this returns within a few milliseconds
+// even when the worker is in the middle of a $(...) command.
+static void StopIconFillThread(void) {
+    if (!g_iconFillThread) return;
+
+    InterlockedExchange(&g_iconFillCancel, 1);
+    WaitForSingleObject(g_iconFillThread, INFINITE);
+    CloseHandle(g_iconFillThread);
+    g_iconFillThread = NULL;
+    g_iconFillCancel = 0;
+
+    if (g_iconFillJob) {
+        if (g_iconFillJob->progs) HeapFree(GetProcessHeap(), 0, g_iconFillJob->progs);
+        if (g_iconFillJob->index) HeapFree(GetProcessHeap(), 0, g_iconFillJob->index);
+        HeapFree(GetProcessHeap(), 0, g_iconFillJob);
+        g_iconFillJob = NULL;
+    }
+}
+
+// Second pass of AddProgramToListView: the icons of the rows that do not have
+// one yet, extracted by the icon worker.  Posted to the main window as
+// WM_APP_FILLICONS so that the window is painted first instead of waiting for
+// every icon.
+static void FillListViewIcons(void) {
+    IconFillJob* job;
+    int needed = 0;
 
     if (!g_hListView || !g_hImageList) return;
 
-    SendMessageW(g_hListView, WM_SETREDRAW, FALSE, 0);
+    // A previous worker may still be running (the list was refreshed while a
+    // slow command was resolving): stop it, its results are stale
+    StopIconFillThread();
 
     for (int i = 0; i < g_programCount; i++) {
-        if (g_rowImage[i] >= 0) continue;
+        if (g_rowImage[i] < 0) needed++;
+    }
+    if (needed == 0) return;
 
-        HICON hIcon = LoadIconFromPath(ProgramIcon(&g_programs[i]));
-        int imageIndex = ImageList_AddIcon(g_hImageList, hIcon);
-        if (hIcon) DestroyIcon(hIcon);
-
-        g_rowImage[i] = imageIndex;
-
-        LVITEMW item = {0};
-        item.mask = LVIF_IMAGE;
-        item.iItem = i;
-        item.iImage = imageIndex;
-        SendMessageW(g_hListView, LVM_SETITEMW, 0, (LPARAM)&item);
+    job = (IconFillJob*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(IconFillJob));
+    if (!job) return;
+    job->progs = (ProgramConfig*)HeapAlloc(GetProcessHeap(), 0, (size_t)needed * sizeof(ProgramConfig));
+    job->index = (int*)HeapAlloc(GetProcessHeap(), 0, (size_t)needed * sizeof(int));
+    if (!job->progs || !job->index) {
+        if (job->progs) HeapFree(GetProcessHeap(), 0, job->progs);
+        if (job->index) HeapFree(GetProcessHeap(), 0, job->index);
+        HeapFree(GetProcessHeap(), 0, job);
+        return;
     }
 
-    SendMessageW(g_hListView, WM_SETREDRAW, TRUE, 0);
-    InvalidateRect(g_hListView, NULL, FALSE);
+    job->hwnd = GetParent(g_hListView);
+    job->generation = g_iconGeneration;
+    job->count = 0;
+    for (int i = 0; i < g_programCount; i++) {
+        if (g_rowImage[i] >= 0) continue;
+        job->index[job->count] = i;
+        job->progs[job->count] = g_programs[i];
+        job->count++;
+    }
+
+    g_iconFillJob = job;
+    g_iconFillCancel = 0;
+    g_iconFillThread = CreateThread(NULL, 0, IconFillThreadProc, job, 0, NULL);
+    if (!g_iconFillThread) {
+        // No thread available: do the work here rather than leaving the rows blank
+        for (int i = 0; i < job->count; i++) {
+            HICON hIcon = LoadIconFromPath(ProgramIcon(&job->progs[i]));
+            ApplyRowIcon(job->index[i], hIcon);
+            if (hIcon) DestroyIcon(hIcon);
+        }
+        if (job->progs) HeapFree(GetProcessHeap(), 0, job->progs);
+        if (job->index) HeapFree(GetProcessHeap(), 0, job->index);
+        HeapFree(GetProcessHeap(), 0, job);
+        g_iconFillJob = NULL;
+    }
 
     if (g_timingOn) {
-        TimingMark("config: listview icons filled programs=%d ms=%.3f",
-                   g_programCount, TimingSpan(t0, NULL));
+        TimingMark("config: icon fill started rows=%d gen=%d", needed, g_iconGeneration);
     }
 }
 
@@ -4298,6 +4460,8 @@ void PopulateListView() {
     SendMessageW(g_hListView, WM_SETREDRAW, TRUE, 0);
     InvalidateRect(g_hListView, NULL, FALSE);
 
+    // Results of an older icon worker belong to rows that no longer exist
+    g_iconGeneration++;
     if (hwnd) PostMessageW(hwnd, WM_APP_FILLICONS, 0, 0);
 }
 
@@ -5021,6 +5185,9 @@ LRESULT CALLBACK EditDialogSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
 // Show edit dialog
 void ShowEditDialog(HWND parent, int index) {
     EnsureUiInit();
+    // The dialog resolves icons itself (preview, OK): stop the background icon
+    // worker so the two never touch the path / substitution caches at once
+    StopIconFillThread();
     g_selectedIconIndex = 0;
     
     // Dialog size is derived from the actual control layout below:
@@ -5388,10 +5555,15 @@ static void OpenConfigFileInEditor(HWND hwnd) {
     GetIniFilePath(iniPath, MAX_PATH);
     files[0] = iniPath;
 
+    // The icon worker resolves paths too: stop it so nothing touches the caches
+    // or the program list concurrently, and let the window restart it below
+    StopIconFillThread();
+
     if (g_textEditor[0]) {
         for (int i = 0; i < g_programCount; i++) {
             if (_wcsicmp(g_programs[i].name, g_textEditor) == 0) {
                 ExecuteProgram(&g_programs[i], files, 1);
+                PostMessageW(hwnd, WM_APP_FILLICONS, 0, 0);
                 return;
             }
         }
@@ -5408,12 +5580,14 @@ static void OpenConfigFileInEditor(HWND hwnd) {
 
         if (PathExists(ProgramPath(&tmp))) {
             ExecuteProgram(&tmp, files, 1);
+            PostMessageW(hwnd, WM_APP_FILLICONS, 0, 0);
             return;
         }
     }
 
     // Nothing configured, or it names nothing that exists
     ShellExecuteW(hwnd, L"open", iniPath, NULL, NULL, SW_SHOWNORMAL);
+    PostMessageW(hwnd, WM_APP_FILLICONS, 0, 0);
 }
 
 // Main window procedure
@@ -5688,10 +5862,25 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
         
         case WM_APP_FILLICONS:
-            // Posted by PopulateListView: rows are in place, icons follow
-            // without holding up the window creation.
+            // Posted by PopulateListView: rows are in place, the icon worker starts
             FillListViewIcons();
             return 0;
+
+        case WM_APP_ICON_READY: {
+            // One icon from the worker: put it on its row unless the list was
+            // rebuilt in the meantime
+            IconReady* ready = (IconReady*)lParam;
+            if (ready) {
+                if (ready->hIcon) {
+                    if (ready->generation == g_iconGeneration) {
+                        ApplyRowIcon(ready->index, ready->hIcon);
+                    }
+                    DestroyIcon(ready->hIcon);
+                }
+                HeapFree(GetProcessHeap(), 0, ready);
+            }
+            return 0;
+        }
         
         case WM_CLOSE: {
             // Save window position and size
@@ -5708,6 +5897,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
         
         case WM_DESTROY:
+            StopIconFillThread();
             if (g_hImageList) {
                 ImageList_Destroy(g_hImageList);
             }
