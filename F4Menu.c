@@ -482,7 +482,7 @@ void ExecuteProgram(ProgramConfig* prog, WCHAR** files, int fileCount);
 BOOL ParamUsesPlaceholders(const WCHAR* param);
 HICON LoadIconFromPath(const WCHAR* iconPath);
 void ExpandEnvStrings(const WCHAR* src, WCHAR* dst, DWORD dstSize);
-void ResolvePathString(const WCHAR* src, WCHAR* dst, DWORD dstSize);
+BOOL ResolvePathString(const WCHAR* src, WCHAR* dst, DWORD dstSize);
 void ResolveProgramPaths(ProgramConfig* prog);
 const WCHAR* ProgramPath(ProgramConfig* prog);
 const WCHAR* ProgramArgs(ProgramConfig* prog);
@@ -663,7 +663,8 @@ void ExpandEnvStrings(const WCHAR* src, WCHAR* dst, DWORD dstSize) {
 // ProgramConfig::resolvedProgram / resolvedArgs / resolvedIcon); the INI file,
 // the main list and the edit dialog keep the unresolved text the user wrote.
 // ---------------------------------------------------------------------------
-#define RESOLVE_TIMEOUT_MS       3000    // a hanging command must not freeze the UI
+#define RESOLVE_TIMEOUT_MS       15000   // a hanging command must not freeze the UI; real tools
+                                         // like "scoopx binpath X" (a pwsh script) need ~11 s
 #define RESOLVE_MAX_OUTPUT       8192    // bytes captured from standard output
 #define RESOLVE_MAX_SUBSTITUTES  8       // expressions handled in one value
 
@@ -773,7 +774,7 @@ static void DecodeCommandOutput(const BYTE* bytes, DWORD len, WCHAR* out, DWORD 
 }
 
 // Run "command" through cmd.exe with a hidden window and capture its stdout.
-static BOOL RunCommandCaptureOutput(const WCHAR* command, WCHAR* out, DWORD outChars) {
+static BOOL RunCommandCaptureOutput(const WCHAR* command, WCHAR* out, DWORD outChars, BOOL* timedOut) {
     WCHAR comspec[MAX_PATH] = L"cmd.exe";
     WCHAR cmdLine[MAX_PATH_LEN * 2];
     DWORD comspecLen;
@@ -790,6 +791,7 @@ static BOOL RunCommandCaptureOutput(const WCHAR* command, WCHAR* out, DWORD outC
     BOOL started;
 
     out[0] = L'\0';
+    if (timedOut) *timedOut = FALSE;
     if (!command || !*command) return TRUE;
 
     comspecLen = GetEnvironmentVariableW(L"ComSpec", comspec, MAX_PATH);
@@ -829,6 +831,14 @@ static BOOL RunCommandCaptureOutput(const WCHAR* command, WCHAR* out, DWORD outC
     for (;;) {
         DWORD avail = 0;
 
+        // Checked before the read as well: a command that keeps printing
+        // progress must not be able to extend its own deadline forever
+        if (GetTickCount() - startTick > RESOLVE_TIMEOUT_MS) {
+            TerminateProcess(pi.hProcess, 1);
+            if (timedOut) *timedOut = TRUE;
+            break;
+        }
+
         if (!PeekNamedPipe(hReadPipe, NULL, 0, NULL, &avail, NULL)) break;
 
         if (avail > 0) {
@@ -854,10 +864,6 @@ static BOOL RunCommandCaptureOutput(const WCHAR* command, WCHAR* out, DWORD outC
             continue;
         }
 
-        if (GetTickCount() - startTick > RESOLVE_TIMEOUT_MS) {
-            TerminateProcess(pi.hProcess, 1);
-            break;
-        }
         Sleep(1);
     }
 
@@ -865,20 +871,32 @@ static BOOL RunCommandCaptureOutput(const WCHAR* command, WCHAR* out, DWORD outC
     CloseHandle(pi.hProcess);
     CloseHandle(hReadPipe);
 
+    if (timedOut && *timedOut) {
+        // The partial output of a killed command is not an answer: reporting it
+        // as one would turn e.g. a progress line into the resolved value
+        out[0] = L'\0';
+        return FALSE;
+    }
+
     if (capturedLen > 0) DecodeCommandOutput(captured, capturedLen, out, outChars);
     NormalizeCommandOutput(out);
     return TRUE;
 }
 
 // Run one $(...) command, or hand back the answer it just produced for the
-// same command text.
-static void CaptureSubstitution(const WCHAR* command, WCHAR* out, DWORD outChars) {
+// same command text.  FALSE when the command produced no usable answer (it was
+// killed at the timeout or could not be started): nothing is cached then, so
+// the next run tries again instead of serving the failure for the whole TTL.
+static BOOL CaptureSubstitution(const WCHAR* command, WCHAR* out, DWORD outChars) {
     double t0 = TimingBegin();
+    BOOL timedOut = FALSE;
+
+    out[0] = L'\0';
 
     if (g_lastSubValid && wcscmp(command, g_lastSubCommand) == 0) {
         wcsncpy_s(out, outChars, g_lastSubOutput, _TRUNCATE);
         if (g_timingOn) g_timing.substHits++;
-        return;
+        return TRUE;
     }
 
     // A persisted answer from a previous run avoids starting cmd.exe at all.
@@ -890,10 +908,20 @@ static void CaptureSubstitution(const WCHAR* command, WCHAR* out, DWORD outChars
             TimingMarkW("subst: cache hit", command);
             TimingSpan(t0, NULL);
         }
-        return;
+        return TRUE;
     }
 
-    RunCommandCaptureOutput(command, out, outChars);
+    if (!RunCommandCaptureOutput(command, out, outChars, &timedOut)) {
+        out[0] = L'\0';
+        if (g_timingOn) {
+            TimingMark("subst: command %s, left unresolved",
+                       timedOut ? "timed out" : "could not be started");
+            TimingMarkW("subst: command", command);
+            TimingSpan(t0, NULL);
+        }
+        return FALSE;
+    }
+
     wcscpy_s(g_lastSubCommand, MAX_PATH_LEN, command);
     wcsncpy_s(g_lastSubOutput, MAX_PATH_LEN * 2, out, _TRUNCATE);
     g_lastSubValid = TRUE;
@@ -908,19 +936,25 @@ static void CaptureSubstitution(const WCHAR* command, WCHAR* out, DWORD outChars
             TimingMarkW("subst: command", command);
         }
     }
+    return TRUE;
 }
 
 // Expand %ENV% variables and $(...) expressions.  An expression without a
 // closing parenthesis is left as literal text, and a value without "$(" is
 // merely environment-expanded, which is what every field used to do.
-void ResolvePathString(const WCHAR* src, WCHAR* dst, DWORD dstSize) {
+//
+// Returns FALSE when at least one $(...) could not be evaluated (its command
+// timed out or could not be started); that expression is left as literal text
+// and the caller must not cache the result.
+BOOL ResolvePathString(const WCHAR* src, WCHAR* dst, DWORD dstSize) {
     DWORD pos = 0;
     int substitutions = 0;
+    BOOL ok = TRUE;
     const WCHAR* p;
 
-    if (!dst || dstSize == 0) return;
+    if (!dst || dstSize == 0) return FALSE;
     dst[0] = L'\0';
-    if (!src) return;
+    if (!src) return TRUE;
 
     p = src;
     while (*p) {
@@ -945,8 +979,16 @@ void ResolvePathString(const WCHAR* src, WCHAR* dst, DWORD dstSize) {
 
                 CopyMemory(command, p + 2, cmdLen * sizeof(WCHAR));
                 command[cmdLen] = L'\0';
-                CaptureSubstitution(command, output, MAX_PATH_LEN * 2);
-                AppendLimited(dst, dstSize, &pos, output);
+                if (CaptureSubstitution(command, output, MAX_PATH_LEN * 2)) {
+                    AppendLimited(dst, dstSize, &pos, output);
+                } else {
+                    // No answer: keep the expression as written, so the value
+                    // names no file instead of silently naming none at all
+                    AppendLimited(dst, dstSize, &pos, L"$(");
+                    AppendLimited(dst, dstSize, &pos, command);
+                    AppendLimited(dst, dstSize, &pos, L")");
+                    ok = FALSE;
+                }
                 substitutions++;
                 p = q + 1;
                 continue;
@@ -966,6 +1008,7 @@ void ResolvePathString(const WCHAR* src, WCHAR* dst, DWORD dstSize) {
         dst[0] = L'\0';
         AppendLimited(dst, dstSize, &pos, expanded);
     }
+    return ok;
 }
 
 // TRUE when every "$(" in the value has a matching ")".  The edit dialog uses
@@ -1306,12 +1349,13 @@ static BOOL PathExists(const WCHAR* path) {
 
 // Resolve one field only when it can actually change: a value without "$"
 // (and without "%") is copied verbatim, so ordinary paths cost nothing.
-static void ResolveFieldIfNeeded(const WCHAR* src, WCHAR* dst, DWORD dstSize) {
+// FALSE when a $(...) in the value could not be evaluated.
+static BOOL ResolveFieldIfNeeded(const WCHAR* src, WCHAR* dst, DWORD dstSize) {
     if (wcschr(src, L'$') || wcschr(src, L'%')) {
-        ResolvePathString(src, dst, dstSize);
-    } else {
-        wcscpy_s(dst, dstSize, src);
+        return ResolvePathString(src, dst, dstSize);
     }
+    wcscpy_s(dst, dstSize, src);
+    return TRUE;
 }
 
 // A resolved value that still names no file, and that is a bare command name,
@@ -1329,18 +1373,23 @@ static void ResolveBareCommand(const WCHAR* value, WCHAR* toward, DWORD outSize)
 // searched, the index that is selected in the dialog stays attached.
 static void ResolveIconFilePart(WCHAR* iconValue, DWORD size) {
     WCHAR file[MAX_PATH_LEN];
+    WCHAR suffix[MAX_PATH_LEN];
     WCHAR* comma;
     WCHAR found[MAX_PATH_LEN];
 
     wcsncpy_s(file, MAX_PATH_LEN, iconValue, _TRUNCATE);
+    suffix[0] = L'\0';
     comma = wcsrchr(file, L',');
-    if (comma) *comma = L'\0';
+    if (comma) {
+        // Keep the ",index" text: the comma itself is the terminator below
+        wcsncpy_s(suffix, MAX_PATH_LEN, comma, _TRUNCATE);
+        *comma = L'\0';
+    }
 
     if (!file[0] || PathExists(file) || HasPathSeparator(file)) return;
     if (!SearchForCommand(file, found, MAX_PATH_LEN)) return;
 
-    if (comma) swprintf(iconValue, size, L"%ls%ls", found, comma);
-    else wcsncpy_s(iconValue, size, found, _TRUNCATE);
+    swprintf(iconValue, size, L"%ls%ls", found, suffix);
 }
 
 // Split a command line into the program and its arguments.
@@ -1493,8 +1542,8 @@ void ResolveProgramPaths(ProgramConfig* prog) {
         return;
     }
 
-    ResolveFieldIfNeeded(prog->path, expanded, MAX_COMMAND_LEN);
-    ResolveFieldIfNeeded(prog->icon, prog->resolvedIcon, MAX_PATH_LEN);
+    BOOL pathOk = ResolveFieldIfNeeded(prog->path, expanded, MAX_COMMAND_LEN);
+    BOOL iconOk = ResolveFieldIfNeeded(prog->icon, prog->resolvedIcon, MAX_PATH_LEN);
 
     SplitCommandLine(expanded, program, MAX_PATH_LEN, args, MAX_PARAM_LEN);
 
@@ -1515,7 +1564,10 @@ void ResolveProgramPaths(ProgramConfig* prog) {
     }
 
     prog->resolved = TRUE;
-    PathCachePut(envPath, envIcon, prog);
+    // A value holding an unevaluated $(...) (its command timed out or could not
+    // be started) is kept in memory but not written to the path cache, so the
+    // next run runs the command again instead of reusing the empty result
+    if (pathOk && iconOk) PathCachePut(envPath, envIcon, prog);
 
     if (g_timingOn) {
         g_timing.resolveCalls++;
@@ -3551,6 +3603,10 @@ static BOOL PathCacheGet(const WCHAR* envPath, const WCHAR* envIcon, ProgramConf
             if (g_timingOn) g_timing.pathCacheMisses++;
             return FALSE;
         }
+
+        // A resolved value still holding "$(" was written by a version that
+        // cached a failed substitution: treat it as a miss and resolve again
+        if (wcsstr(e->resProgram, L"$(") || wcsstr(e->resIcon, L"$(")) continue;
 
         wcscpy_s(prog->resolvedProgram, MAX_PATH_LEN, e->resProgram);
         wcscpy_s(prog->resolvedArgs, MAX_PARAM_LEN, e->resArgs);
