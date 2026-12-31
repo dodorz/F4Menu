@@ -6459,10 +6459,13 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLi
     // Scan for /ini parameter and collect file arguments
     WCHAR* fileArgs[256];
     int fileArgCount = 0;
+    BOOL precache = FALSE;
     
     for (int i = 1; i < argc; i++) {
         if (_wcsicmp(argv[i], L"/ini") == 0 && i + 1 < argc) {
             wcscpy_s(g_customIniPath, MAX_PATH, argv[++i]);
+        } else if (_wcsicmp(argv[i], L"/precache") == 0) {
+            precache = TRUE;
         } else if (argv[i][0] != L'/') {
             fileArgs[fileArgCount++] = argv[i];
         }
@@ -6471,6 +6474,40 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLi
     if (g_timingOn) {
         TimingMark("args: files=%d", fileArgCount);
         TimingMarkW("ini: requested", g_customIniPath[0] ? g_customIniPath : L"(next to the exe)");
+    }
+
+    // "/precache" fills the side caches without opening a window: every
+    // program's Path/Icon is resolved (running its $(...) command once) and its
+    // icon is decoded into the icon and menu caches, so the next right-click
+    // has nothing left to run.  Handy after an install or update:
+    //     F4Menu.exe /precache [/ini <path>]
+    if (precache) {
+        double t0 = TimingBegin();
+        int iconSize = DPI_SCALE(16);
+        int unresolved = 0;
+
+        TimingMark("precache: start");
+        LoadPrograms();
+
+        for (int i = 0; i < g_programCount; i++) {
+            ProgramConfig* prog = &g_programs[i];
+
+            // ProgramPath / ProgramIcon resolve on first use; an unevaluated
+            // $(...) is left in place and simply not cached
+            ProgramPath(prog);
+            GetCachedIconBitmap(ProgramIcon(prog), iconSize);
+            if (wcsstr(prog->resolvedProgram, L"$(") || wcsstr(prog->resolvedIcon, L"$(")) unresolved++;
+        }
+        FreeIconCache();
+
+        IconPersistSave();
+        MenuCacheSave();
+        PathCacheSave();
+        SubstCacheSave();
+        TimingMark("precache: done programs=%d unresolved=%d ms=%.3f",
+                   g_programCount, unresolved, TimingSpan(t0, NULL));
+        TimingClose();
+        return 0;
     }
 
     if (fileArgCount == 0) {
