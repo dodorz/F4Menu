@@ -79,6 +79,7 @@ extern wchar_t** __wargv;
 #define IDC_BTN_EXIT 1007
 #define IDC_BTN_UP 1008
 #define IDC_BTN_DOWN 1009
+#define IDC_BTN_EDITINI 1010
 
 #define IDD_EDIT_NAME 2001
 #define IDD_EDIT_PATH 2002
@@ -131,6 +132,11 @@ int g_programCount = 0;
 // [General] defaults, applied to every program that does not set its own
 int g_defaultMode = MODE_SEPARATE;
 int g_defaultWindow = WINDOW_NORMAL;
+
+// [General] TextEditor: what the "编辑配置" button opens the INI with.  Either
+// the section name of one of the configured programs or a command line of its
+// own (path, arguments, %ENV%, $(...)).  Empty: the shell's .ini handler.
+WCHAR g_textEditor[MAX_COMMAND_LEN];
 HWND g_hListView = NULL;
 HIMAGELIST g_hImageList = NULL;
 HFONT g_hFont = NULL;
@@ -493,6 +499,9 @@ static void SubstCachePut(const WCHAR* command, const WCHAR* output);
 static void SubstCacheSave(void);
 static BOOL PathCacheGet(const WCHAR* envPath, const WCHAR* envIcon, ProgramConfig* prog);
 static void PathCachePut(const WCHAR* envPath, const WCHAR* envIcon, const ProgramConfig* prog);
+static void OpenConfigFileInEditor(HWND hwnd);
+static BOOL IniFileChanged(void);
+static void IniStampNow(void);
 static void PathCacheSave(void);
 BOOL GetExeProductName(const WCHAR* exePath, WCHAR* name, DWORD nameSize);
 void AddProgramFromFilePath(HWND hwnd, const WCHAR* exePath);
@@ -2281,18 +2290,24 @@ void LoadPrograms() {
 
     GetIniFilePath(g_iniPath, MAX_PATH);
     g_programCount = 0;
+    g_textEditor[0] = L'\0';
     ResetSubstitutionCache();
 
     if (g_timingOn) TimingMarkW("LoadPrograms: ini", g_iniPath);
 
     IniFile ini = {0};
-    if (!IniLoad(&ini, g_iniPath)) return;
+    if (!IniLoad(&ini, g_iniPath)) {
+        IniStampNow();
+        return;
+    }
 
     // Defaults every program inherits unless it sets its own
     const WCHAR* val = IniGet(&ini, L"General", L"DefaultMode");
     g_defaultMode = (val && *val) ? ParseModeValue(val) : MODE_SEPARATE;
     val = IniGet(&ini, L"General", L"DefaultWindow");
     g_defaultWindow = (val && *val) ? ParseWindowValue(val) : WINDOW_NORMAL;
+    val = IniGet(&ini, L"General", L"TextEditor");
+    CopyField(g_textEditor, MAX_COMMAND_LEN, val);
 
     // Sections are taken in the order they appear in the file, and a section is a
     // program when it has a non-empty Path key.  Consecutive entries of the same
@@ -2329,6 +2344,7 @@ void LoadPrograms() {
     }
 
     IniFree(&ini);
+    IniStampNow();
 
     if (g_timingOn) {
         TimingMark("LoadPrograms: done programs=%d sections=%d ms=%.3f",
@@ -2404,7 +2420,9 @@ static BOOL AppendGeneralSection(TextBuf* tb) {
     if (!EnsureBlankLine(tb)) return FALSE;
     if (!TextBufAppend(tb, L"[General]\r\n")) return FALSE;
     if (!TextBufAppendKey(tb, L"DefaultMode", ModeName(g_defaultMode))) return FALSE;
-    return TextBufAppendKey(tb, L"DefaultWindow", WindowName(g_defaultWindow));
+    if (!TextBufAppendKey(tb, L"DefaultWindow", WindowName(g_defaultWindow))) return FALSE;
+    // Written even when empty, so the key is visible in the file
+    return TextBufAppendKey(tb, L"TextEditor", g_textEditor);
 }
 
 // Keys are written in the order the edit dialog shows them. Empty optional fields
@@ -2465,6 +2483,7 @@ void SavePrograms() {
     WriteTextFileW(g_iniPath, tb.data, tb.len);
     TextBufFree(&tb);
     IniFree(&ini);
+    IniStampNow();
 }
 
 // ---------------------------------------------------------------------------
@@ -5326,6 +5345,77 @@ void AddProgramFromFilePath(HWND hwnd, const WCHAR* exePath) {
     g_prefillType[0] = L'\0';
 }
 
+// Write time and size of the config file as F4Menu last read or wrote it.  A
+// difference means the file was edited outside (the "编辑配置" button opens it in
+// a text editor) and the list has to be reloaded before anything writes the
+// in-memory programs back over those edits.
+static ULONGLONG g_iniStamp = 0;
+static DWORD g_iniStampSize = 0;
+
+static void IniStampNow(void) {
+    WIN32_FILE_ATTRIBUTE_DATA fad;
+
+    g_iniStamp = 0;
+    g_iniStampSize = 0;
+    if (GetFileAttributesExW(g_iniPath, GetFileExInfoStandard, &fad)) {
+        g_iniStamp = ((ULONGLONG)fad.ftLastWriteTime.dwHighDateTime << 32) |
+                     fad.ftLastWriteTime.dwLowDateTime;
+        g_iniStampSize = fad.nFileSizeLow;
+    }
+}
+
+static BOOL IniFileChanged(void) {
+    WIN32_FILE_ATTRIBUTE_DATA fad;
+    ULONGLONG stamp;
+
+    if (!GetFileAttributesExW(g_iniPath, GetFileExInfoStandard, &fad)) return FALSE;
+    stamp = ((ULONGLONG)fad.ftLastWriteTime.dwHighDateTime << 32) |
+            fad.ftLastWriteTime.dwLowDateTime;
+    return stamp != g_iniStamp || fad.nFileSizeLow != g_iniStampSize;
+}
+
+// Open the configuration file in the text editor named by [General] TextEditor.
+//
+// The value is either the section name of one of the configured programs (its
+// command line is used, with the file appended or placed at %1 / %*) or a
+// command line of its own (path, arguments, %ENV%, $(...)).  With no value, or
+// one that names no existing file, the shell opens the .ini with whatever is
+// associated with it.
+static void OpenConfigFileInEditor(HWND hwnd) {
+    WCHAR iniPath[MAX_PATH];
+    WCHAR* files[1];
+
+    GetIniFilePath(iniPath, MAX_PATH);
+    files[0] = iniPath;
+
+    if (g_textEditor[0]) {
+        for (int i = 0; i < g_programCount; i++) {
+            if (_wcsicmp(g_programs[i].name, g_textEditor) == 0) {
+                ExecuteProgram(&g_programs[i], files, 1);
+                return;
+            }
+        }
+
+        // Not a section name: use it as a command line, through the same path a
+        // program entry takes so %1 / %* and quoting behave the same way
+        ProgramConfig tmp;
+
+        memset(&tmp, 0, sizeof(tmp));
+        wcscpy_s(tmp.name, MAX_NAME_LEN, L"文本编辑器");
+        wcscpy_s(tmp.path, MAX_COMMAND_LEN, g_textEditor);
+        tmp.mode = MODE_SEPARATE;
+        tmp.window = WINDOW_INHERIT;
+
+        if (PathExists(ProgramPath(&tmp))) {
+            ExecuteProgram(&tmp, files, 1);
+            return;
+        }
+    }
+
+    // Nothing configured, or it names nothing that exists
+    ShellExecuteW(hwnd, L"open", iniPath, NULL, NULL, SW_SHOWNORMAL);
+}
+
 // Main window procedure
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
@@ -5347,9 +5437,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             // to the bottom edge with the Exit button aligned to the list's right)
             int btnY = DPI_SCALE(500);
             int btnX = DPI_SCALE(10);
-            int btnWidth = DPI_SCALE(65);
+            int btnWidth = DPI_SCALE(72);
             int btnHeight = DPI_SCALE(30);
-            int btnSpacing = DPI_SCALE(75);
+            int btnSpacing = DPI_SCALE(82);
             
             CreateWindowW(L"BUTTON", L"添加", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
                 btnX, btnY, btnWidth, btnHeight, hwnd, (HMENU)IDC_BTN_ADD, g_hInst, NULL);
@@ -5369,6 +5459,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             
             CreateWindowW(L"BUTTON", L"下移", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
                 btnX, btnY, btnWidth, btnHeight, hwnd, (HMENU)IDC_BTN_DOWN, g_hInst, NULL);
+            btnX += btnSpacing;
+            
+            CreateWindowW(L"BUTTON", L"编辑配置", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+                btnX, btnY, btnWidth, btnHeight, hwnd, (HMENU)IDC_BTN_EDITINI, g_hInst, NULL);
             btnX += btnSpacing;
             
             CreateWindowW(L"BUTTON", L"关于", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
@@ -5400,21 +5494,21 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                          width - DPI_SCALE(20), height - btnRowReserve - DPI_SCALE(10), SWP_NOZORDER);
 
             // Button row: Add anchors to the ListView's left edge, Exit to its
-            // right edge; the five middle buttons spread evenly in between.
+            // right edge; the middle buttons spread evenly in between.
             int btnY = height - btnRowReserve + btnGap;
             int btnLeft = DPI_SCALE(10);                   // matches ListView left edge
             int btnRight = width - DPI_SCALE(10);          // matches ListView right edge
-            int btnW = DPI_SCALE(65);
-            int btnCount = 7;
+            int btnW = DPI_SCALE(72);
+            int btnCount = 8;
 
             // Even spacing: each button's left edge = left + i * step,
             // except the last which is flush right (step absorbed by widths).
             int span = btnRight - btnLeft - btnW;          // travel of the button's left edge
             int step = span / (btnCount - 1);
 
-            const int btnIds[7] = {
+            const int btnIds[8] = {
                 IDC_BTN_ADD, IDC_BTN_EDIT, IDC_BTN_DELETE, IDC_BTN_UP,
-                IDC_BTN_DOWN, IDC_BTN_ABOUT, IDC_BTN_EXIT
+                IDC_BTN_DOWN, IDC_BTN_EDITINI, IDC_BTN_ABOUT, IDC_BTN_EXIT
             };
             for (int i = 0; i < btnCount; i++) {
                 int bx = btnLeft + (i == btnCount - 1 ? span : step * i);
@@ -5467,6 +5561,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     MoveSelectedProgram(1);
                     return 0;
                 }
+
+                case IDC_BTN_EDITINI:
+                    OpenConfigFileInEditor(hwnd);
+                    return 0;
                 
                 case IDC_BTN_ABOUT:
                     ShowAboutDialog(hwnd);
@@ -5556,13 +5654,23 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
         
         case WM_GETMINMAXINFO: {
-            // Keep the window large enough for the button row (about 525 px
-            // wide for seven buttons) and the list plus button row vertically
+            // Keep the window large enough for the button row (about 640 px
+            // wide for eight buttons) and the list plus button row vertically
             MINMAXINFO* mmi = (MINMAXINFO*)lParam;
-            mmi->ptMinTrackSize.x = DPI_SCALE(540);
+            mmi->ptMinTrackSize.x = DPI_SCALE(660);
             mmi->ptMinTrackSize.y = DPI_SCALE(350);
             return 0;
         }
+
+        case WM_ACTIVATE:
+            // Coming back from the external editor (the "编辑配置" button): if
+            // the file changed, reload it before the in-memory list can write
+            // its stale copy back over the edits
+            if (LOWORD(wParam) != WA_INACTIVE && IniFileChanged()) {
+                LoadPrograms();
+                PopulateListView();
+            }
+            return 0;
 
         case WM_DROPFILES: {
             HDROP hDrop = (HDROP)wParam;

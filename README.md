@@ -25,6 +25,10 @@ Windows 文件启动器与配置工具。纯 C + Win32 API 编写，无第三方
 
 “浏览…”只替换命令里的程序部分，后面已经写好的参数会保留。
 
+窗口底部的“编辑配置”按钮用外部编辑器打开 `F4Menu.ini` 本身，编辑器由配置文件
+`[General]` 里的 `TextEditor` 指定（见下）；编辑完回到主界面时，如果文件改过，
+列表会自动重新读取，不会用内存里的旧列表盖掉手改的内容。
+
 ### 配置文件格式
 
 `F4Menu.ini`（UTF-8）里**一个段就是一个程序**：
@@ -37,6 +41,7 @@ Windows 文件启动器与配置工具。纯 C + Win32 API 编写，无第三方
 [General]
 DefaultMode=separate        ; 所有未单独指定 Mode 的程序都用这个
 DefaultWindow=normal
+TextEditor=记事本            ; “编辑配置”按钮用什么打开本文件：节名，或直接写路径/命令
 
 [记事本]
 Path=%SystemRoot%\System32\notepad.exe
@@ -58,6 +63,14 @@ Type=jpg,jpeg,png
 | `Type` | 匹配的文件扩展名，逗号分隔 |
 | `Mode` | `separate`（每个文件单独启动）/ `merge`（多个文件传给同一实例） |
 | `Window` | `normal` / `max` / `min` |
+
+`[General]` 里的键：
+
+| 键 | 说明 |
+|----|------|
+| `DefaultMode` | 未写 `Mode` 的程序用哪种模式（`separate` / `merge`） |
+| `DefaultWindow` | 未写 `Window` 的程序用哪种窗口状态（`normal` / `max` / `min`） |
+| `TextEditor` | 用什么打开文本文件（即“编辑配置”按钮打开的 `F4Menu.ini`）：填**下面某个程序的节名**（如 `记事本`，用它自己的命令，文件自动追加到末尾或放到 `%1`），或**直接写路径/命令行**（如 `%SystemRoot%\System32\notepad.exe`、`scoopx Notepad3`，同样支持 `%ENV%`、`$(...)`、`%1` 占位符）。留空则用系统默认的 `.ini` 打开方式 |
 
 `Path`（命令）的写法：
 
